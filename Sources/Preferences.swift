@@ -18,7 +18,8 @@ enum Prefs {
     static let migratedV2 = "migratedV2"
 
     static let oldDefaultTemplate = "$codex-handoff 自动交接：当前会话上下文已用 {pct}%（{used}/{window} tokens，剩余 {remaining}）。请按 codex-handoff skill 流程立即创建新任务继续当前工作。"
-    static let defaultTemplate = "自动交接：当前会话上下文剩余 {rem_pct}%（窗口 {window} tokens，剩余 {remaining}）。请立即新建一个任务/Thread 继续当前工作（不要在当前会话里继续），并以文末的交接摘要为起点，不要重复已完成的部分。"
+    static let defaultTemplate = "先核对用户最新要求、工作区改动和验证结果。保留已有修改，只继续尚未完成的部分。若任务已完成，说明结果即可。"
+    static let previousTemplate = "自动交接：当前会话上下文剩余 {rem_pct}%（窗口 {window} tokens，剩余 {remaining}）。请立即新建一个任务/Thread 继续当前工作（不要在当前会话里继续），并以文末的交接摘要为起点，不要重复已完成的部分。"
 
     static func register(in d: UserDefaults = .standard) {
         // Older versions allowed silent handoffs and native database writes.
@@ -50,13 +51,10 @@ enum Prefs {
                 d.set(rem, forKey: remainingPctThreshold)
                 d.set("remainingPct", forKey: triggerMode)
             }
-            if let tpl = d.string(forKey: messageTemplate), tpl == oldDefaultTemplate || tpl.contains("已用 {pct}%") {
-                d.set(defaultTemplate, forKey: messageTemplate)
-            }
             d.set(true, forKey: migratedV2)
         }
-        // The old default referenced a codex-handoff skill that no longer exists; migrate it too.
-        if let tpl = d.string(forKey: messageTemplate), tpl.contains("codex-handoff") {
+        // Preserve custom templates, even when they mention a former default.
+        if let tpl = d.string(forKey: messageTemplate), [oldDefaultTemplate, previousTemplate].contains(tpl) {
             d.set(defaultTemplate, forKey: messageTemplate)
         }
     }

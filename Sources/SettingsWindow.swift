@@ -308,20 +308,32 @@ private struct SettingsForm: View {
     let commitEditing: () -> Void
     let save: (SettingsDraft, SettingsThreshold) -> Void
     let cancel: () -> Void
+    @StateObject private var templateInput = SettingsTemplateInput()
+    @State private var showExample = false
     @State private var invalidThreshold = false
     @FocusState private var thresholdFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            Form {
-                switch model.page {
-                case .general: general
-                case .handoff: handoff
-                case .privacy: privacy
-                case .platforms: platforms
+            Group {
+                if model.page == .handoff {
+                    ScrollView {
+                        handoff
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 12)
+                    }
+                } else {
+                    Form {
+                        switch model.page {
+                        case .general: general
+                        case .privacy: privacy
+                        case .platforms: platforms
+                        case .handoff: EmptyView()
+                        }
+                    }
+                    .formStyle(.grouped)
                 }
             }
-            .formStyle(.grouped)
             .id(model.page)
 
             Divider()
@@ -382,55 +394,181 @@ private struct SettingsForm: View {
     }
 
     private var handoff: some View {
-        Group {
-            Section {
-                Picker(t("触发方式", "Trigger"), selection: $model.draft.trigger) {
-                    Text(t("剩余窗口比例", "Remaining window percentage")).tag(SettingsTrigger.remainingPct)
-                    Text(t("剩余 tokens", "Remaining tokens")).tag(SettingsTrigger.remainingTokens)
-                    Text(t("累计上下文 tokens", "Cumulative context tokens")).tag(SettingsTrigger.totalTokens)
+        VStack(alignment: .leading, spacing: 12) {
+            handoffGroup(t("触发规则", "Trigger Rules")) {
+                HStack {
+                    Text(t("触发方式", "Trigger"))
+                    Spacer()
+                    Picker(t("触发方式", "Trigger"), selection: $model.draft.trigger) {
+                        Text(t("剩余窗口比例", "Remaining window percentage")).tag(SettingsTrigger.remainingPct)
+                        Text(t("剩余 tokens", "Remaining tokens")).tag(SettingsTrigger.remainingTokens)
+                        Text(t("累计用量", "Cumulative context tokens")).tag(SettingsTrigger.totalTokens)
+                    }
+                    .labelsHidden().frame(width: 260, alignment: .trailing).passPointer()
                 }
-                .passPointer()
-                LabeledContent {
+
+                HStack {
+                    Text(t("触发阈值", "Threshold"))
+                    Spacer()
                     TextField(t("触发阈值", "Threshold"), text: $model.draft.threshold)
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)
                         .frame(width: 100)
                         .focused($thresholdFocused)
-                } label: {
-                    rowLabel(t("触发阈值", "Threshold"), detail: thresholdHelp)
                 }
-                Picker(t("交接方式", "Handoff strategy"), selection: $model.draft.resume) {
-                    Text(t("新建会话并附上摘要", "Start a session with a summary")).tag(false)
-                    Text(t("唤醒并续接原会话", "Resume the original session")).tag(true)
-                }
-                .help(t("新建会话时以结构化摘要为首条消息。续接原会话时由工具压缩上下文。",
-                        "A new session starts with a structured summary. Resuming uses the tool’s own context compaction."))
-                .passPointer()
-                Picker(t("Codex 新线程", "New Codex thread"), selection: $model.draft.useQueue) {
-                    Text(t("Pass 直建并交给桌面端", "Create directly and open in Codex")).tag(false)
-                    Text(t("旧会话转交（codex queue）", "Delegate via codex queue")).tag(true)
-                }
-                .help(t("直建通过 app-server 新建线程并唤醒桌面端。队列转交让原线程创建新线程。",
-                        "Direct creation uses app-server and wakes the desktop app. Queue delegation asks the original thread to create the new one."))
-                .passPointer()
-            } header: {
-                Text(t("交接规则", "Handoff Rules"))
-            } footer: {
-                Text(t("达到阈值时始终询问。仅「立即交接此会话」可跳过确认。",
-                       "Threshold handoffs always ask for confirmation. Only “Handoff now” can skip it."))
+                handoffNote(thresholdHelp)
+                handoffNote(t("自动交接前始终询问。只有手动点“立即交接”会跳过确认。",
+                              "Threshold handoffs always ask for confirmation. Only “Handoff now” can skip it."))
             }
 
-            Section {
-                TextEditor(text: $model.draft.template)
-                    .font(.body)
-                    .frame(minHeight: 78)
-                    .accessibilityLabel(t("交接消息模板", "Handoff Message Template"))
-            } header: {
-                Text(t("交接消息模板", "Handoff Message Template"))
-            } footer: {
-                Text(t("变量", "Variables") + "  {rem_pct} {window} {remaining} {pct} {used} {thread_id} {title} {project} {cwd}")
+            handoffGroup(t("会话交接", "Session Handoff")) {
+                HStack {
+                    Text(t("交接方式", "Strategy"))
+                    Spacer()
+                    Picker(t("交接方式", "Strategy"), selection: $model.draft.resume) {
+                        Text(t("新建会话", "Start a new session")).tag(false)
+                        Text(t("续接原会话", "Resume the original session")).tag(true)
+                    }
+                    .labelsHidden().frame(width: 260, alignment: .trailing).passPointer()
+                }
+
+                if model.draft.resume {
+                    handoffNote(t("唤醒原会话，由工具压缩上下文后继续。",
+                                  "Wake the original session and let the tool compact its context before continuing."))
+                } else {
+                    HStack {
+                        Text(t("Codex 新线程", "New Codex thread"))
+                        Spacer()
+                        Picker(t("Codex 新线程", "New Codex thread"), selection: $model.draft.useQueue) {
+                            Text(t("由 Pass 直接创建", "Create directly from Pass")).tag(false)
+                            Text(t("通过 Codex 队列转交", "Delegate via Codex queue")).tag(true)
+                        }
+                        .labelsHidden().frame(width: 260, alignment: .trailing).passPointer()
+                    }
+
+                    if model.draft.useQueue {
+                        handoffNote(t("Pass 会自动附加创建新线程的指令，并将消息排入原线程的队列。",
+                                      "Pass automatically adds instructions to create a new thread and queues the message in the original thread."))
+                    }
+                }
+            }
+
+            if !model.draft.resume {
+                templateSection
             }
         }
+    }
+
+    private var templateSection: some View {
+        let title = t("交接消息模板", "Handoff Message Template")
+        return handoffGroup(title) {
+            handoffNote(t("新会话的首条消息由此模板和交接摘要组成。",
+                          "The first message in a new session combines this template with the handoff summary."))
+
+            SettingsTemplateEditor(text: $model.draft.template, title: title, input: templateInput)
+                .frame(height: 78)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(.primary.opacity(0.10))
+                        .allowsHitTesting(false)
+                }
+
+            HStack {
+                Menu(t("插入变量", "Insert Variable")) {
+                    templateVariable("rem_pct", t("剩余百分比", "Remaining percentage"))
+                    templateVariable("window", t("上下文窗口", "Context window"))
+                    templateVariable("remaining", t("剩余 tokens", "Remaining tokens"))
+                    templateVariable("pct", t("已用百分比", "Used percentage"))
+                    templateVariable("used", t("已用 tokens", "Used tokens"))
+                    Divider()
+                    templateVariable("thread_id", t("线程 ID", "Thread ID"))
+                    templateVariable("title", t("会话标题", "Session title"))
+                    templateVariable("project", t("项目名称", "Project name"))
+                    templateVariable("cwd", t("工作目录", "Working directory"))
+                }
+                .fixedSize()
+                .passPointer()
+
+                Spacer()
+                Button(t("预览示例", "Preview Example")) {
+                    commitEditing()
+                    showExample = true
+                }
+                .passPointer()
+                .sheet(isPresented: $showExample) { exampleSheet }
+                Button(t("恢复默认模板", "Restore Default Template")) {
+                    commitEditing()
+                    model.draft.template = Prefs.defaultTemplate
+                }
+                .passPointer()
+            }
+        }
+    }
+
+    private var exampleSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(t("Codex 交接示例", "Codex Handoff Example")).font(.title2.bold())
+            Text(t("仅使用模拟会话，不会发送或保存。", "Sample session only. Nothing is sent or saved."))
+                .foregroundStyle(.secondary)
+            ScrollView {
+                Text(verbatim: exampleMessage)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+            HStack {
+                Spacer()
+                Button(t("完成", "Done")) { showExample = false }
+                    .keyboardShortcut(.defaultAction).passPointer()
+            }
+        }.padding(20).frame(width: 550, height: 440)
+    }
+
+    private var exampleMessage: String {
+        let sample = ThreadState(filePath: "")
+        sample.threadId = "demo"
+        sample.used = 80000
+        sample.window = 100000
+        sample.remember("为搜索页增加键盘导航。")
+        sample.remember("保留现有快捷键，补充空列表测试。")
+        sample.lastAssistant = "已支持方向键切换。空列表测试尚未执行。"
+        let template = model.draft.template.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HandoffDraft.compose(sample, template: template.isEmpty ? Prefs.defaultTemplate : template,
+            queue: model.draft.useQueue, share: model.draft.history,
+            title: "搜索页键盘导航", cwd: "/Demo/Atlas", project: "Atlas") { "分支与改动\n## main\n M Search.swift" }
+    }
+
+    private func handoffGroup<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(alignment: .leading, spacing: 6, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func templateVariable(_ name: String, _ label: String) -> some View {
+        let token = "{\(name)}"
+        return Button("\(label)  \(token)") {
+            templateInput.insert(token)
+        }
+    }
+
+    private func handoffNote(_ note: String) -> some View {
+        Text(note)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var privacy: some View {
@@ -542,5 +680,70 @@ private struct SettingsForm: View {
 
     private func t(_ zh: String, _ en: String) -> String {
         english ? en : zh
+    }
+}
+
+private struct SettingsTemplateEditor: NSViewRepresentable {
+    @Binding var text: String
+    let title: String
+    let input: SettingsTemplateInput
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        let textView = scrollView.documentView as! NSTextView
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        scrollView.autohidesScrollers = true
+
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .textColor
+        textView.drawsBackground = false
+        textView.insertionPointColor = .textColor
+        textView.textContainerInset = NSSize(width: 5, height: 6)
+        textView.setAccessibilityLabel(title)
+        textView.delegate = input
+        input.editor = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        input.text = $text
+        guard let textView = scrollView.documentView as? NSTextView, textView.string != text else { return }
+        textView.string = text
+    }
+}
+
+private final class SettingsTemplateInput: NSObject, ObservableObject, NSTextViewDelegate {
+    weak var editor: NSTextView?
+    var text: Binding<String>?
+
+    func insert(_ token: String) {
+        guard let editor, let window = editor.window else { return }
+        let selection = editor.selectedRange()
+        guard window.makeFirstResponder(editor) else { return }
+        editor.insertText(token, replacementRange: selection)
+        editor.scrollRangeToVisible(editor.selectedRange())
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard let editor = notification.object as? NSTextView else { return }
+        text?.wrappedValue = editor.string
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        switch command {
+        case #selector(NSResponder.insertTab(_:)):
+            textView.window?.selectNextKeyView(textView)
+        case #selector(NSResponder.insertBacktab(_:)):
+            textView.window?.selectPreviousKeyView(textView)
+        default:
+            return false
+        }
+        return true
     }
 }

@@ -32,7 +32,7 @@ final class ThreadState {
     var firstRequest = ""
     var completedTurns = 0
     func remember(_ text: String) {
-        if firstRequest.isEmpty { firstRequest = String(text.prefix(1200)) }
+        if firstRequest.isEmpty && !HandoffDraft.injected(text) { firstRequest = String(text.prefix(1200)) }
         users.append(String(text.prefix(400)))
         if users.count > 5 { users.removeFirst(users.count - 5) }
     }

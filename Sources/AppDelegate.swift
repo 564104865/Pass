@@ -821,7 +821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func resumeMessage(for t: ThreadState) -> String {
-        "继续当前工作：上一轮上下文即将用尽，请先简要梳理已完成内容与剩余步骤（必要时自行压缩/整理上下文），然后接着做未完成的部分，不要重复已完成的工作。"
+        "【续接】请在本会话核对最新要求、已完成项和验证结果，只继续未完成的工作。任务已完成时请直接说明结果。"
     }
 
     private func performResumeHandoff(_ t: ThreadState, msg: String) {
@@ -884,34 +884,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeDraft(_ t: ThreadState, resume: Bool) -> HandoffDraft {
         if resume { return HandoffDraft(message: resumeMessage(for: t), resume: true) }
         let forceNewThread = t.provider == .codex && UserDefaults.standard.string(forKey: Prefs.codexHandoffVia) == "appserver"
-        let remaining = max(0, t.window - t.used)
-        let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
         let share = UserDefaults.standard.bool(forKey: Privacy.history)
         let title = share ? monitor.title(for: t.threadId) : ""
-        let oldName = share ? displayName(for: t) : "Pass"
-        var msg = UserDefaults.standard.string(forKey: Prefs.messageTemplate) ?? Prefs.defaultTemplate
-        msg = msg.replacingOccurrences(of: "{rem_pct}", with: String(format: "%.0f", remPct))
-        msg = msg.replacingOccurrences(of: "{pct}", with: String(format: "%.0f", pctValue(t) * 100))
-        msg = msg.replacingOccurrences(of: "{used}", with: String(t.used))
-        msg = msg.replacingOccurrences(of: "{window}", with: String(t.window))
-        msg = msg.replacingOccurrences(of: "{remaining}", with: String(remaining))
-        msg = msg.replacingOccurrences(of: "{thread_id}", with: t.threadId)
-        msg = msg.replacingOccurrences(of: "{title}", with: title.isEmpty ? oldName : title)
         let proj = projectPath(t)
-        msg = msg.replacingOccurrences(of: "{cwd}", with: proj)
-        msg = msg.replacingOccurrences(of: "{project}", with: shortProjectName(proj))
-        let brief = HandoffDraft.summary(t, share: share) { gitSnapshot(cwd: proj) }
-        if t.provider != .codex || forceNewThread {
-            if msg.contains("codex-handoff") || msg.contains("新建一个任务/Thread") {
-                msg = "【续接「\(oldName)」】上一会话上下文剩余仅 \(String(format: "%.0f", remPct))%（窗口 \(t.window) tokens，剩余 \(remaining)）。下面是上一会话的交接摘要，已作为你继续工作的起点：请直接接着未完成的部分继续，不要重复已完成的工作。"
-            }
-            if !proj.isEmpty {
-                msg += "\n工作目录：\(proj)（请在该项目中继续）"
-            }
-            msg += "\n\n" + brief
-        } else {
-            msg += "\n\n附：上一会话交接摘要（新 Thread 请以此为起点继续，无需重复已完成的工作）：\n" + brief
-        }
+        let msg = HandoffDraft.compose(t,
+            template: UserDefaults.standard.string(forKey: Prefs.messageTemplate) ?? Prefs.defaultTemplate,
+            queue: t.provider == .codex && !forceNewThread, share: share,
+            title: share && title.isEmpty ? displayName(for: t) : title,
+            cwd: proj, project: shortProjectName(proj)) { gitSnapshot(cwd: proj) }
         let file = share && UserDefaults.standard.bool(forKey: Prefs.generateSummary)
             ? HandoffDraft.destination(cwd: proj, project: UserDefaults.standard.bool(forKey: Privacy.project)) : nil
         return HandoffDraft(message: msg, file: file, direct: forceNewThread)
@@ -1117,11 +1097,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func gitSnapshot(cwd: String) -> String {
         guard !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd) else { return "" }
         var out: [String] = []
-        for args in [["status", "--short", "--branch"], ["log", "-5", "--oneline"]] {
+        for (label, args) in [("分支与改动", ["status", "--short", "--branch"]), ("最近提交", ["log", "-5", "--oneline"])] {
             let res = runProcess("/usr/bin/git", ["-C", cwd] + args, timeout: 3)
             if res.status == 0 {
                 let s = res.out.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !s.isEmpty { out.append(s) }
+                if !s.isEmpty { out.append(label + "\n" + s) }
             }
         }
         return out.joined(separator: "\n\n")
@@ -1220,11 +1200,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Formatting & logging
-
-    private func pctValue(_ t: ThreadState) -> Double {
-        guard t.window > 0 else { return 0 }
-        return Double(t.used) / Double(t.window)
-    }
 
     private func fmt(_ n: Int) -> String {
         let f = NumberFormatter()
