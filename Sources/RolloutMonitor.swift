@@ -36,6 +36,7 @@ final class ThreadState {
         users.append(String(text.prefix(400)))
         if users.count > 5 { users.removeFirst(users.count - 5) }
     }
+    var stepCount: Int?
     var customTitle: String = ""
     var createdThread: Bool = false
     var lastActivity: Date = Date.distantPast
@@ -71,6 +72,7 @@ final class ThreadState {
         copy.firstRequest = firstRequest
         copy.completedTurns = completedTurns
         copy.users = users
+        copy.stepCount = stepCount
         copy.customTitle = customTitle
         copy.createdThread = createdThread
         copy.lastActivity = lastActivity
@@ -138,7 +140,7 @@ final class RolloutMonitor {
     let sessionsDir: URL
     let claudeProjectsDir: URL
     let workbuddyProjectsDir: URL
-    private let antigravityDB: URL?
+    let antigravityDB: URL?
     private let queue = DispatchQueue(label: "io.passapp.Pass.monitor", qos: .utility)
 
     private var cursors: [String: FileCursor] = [:]
@@ -191,40 +193,63 @@ final class RolloutMonitor {
             codexHome: codexHome,
             claudeProjectsDir: home.appendingPathComponent(".claude/projects"),
             workbuddyProjectsDir: home.appendingPathComponent(".workbuddy-ai/projects"),
-            antigravityDB: home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+            antigravityDB: home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db"),
+            disabled: Set(UserDefaults.standard.stringArray(forKey: "disabledProviders") ?? [])
         )
     }
 
-    init(codexHome: URL, claudeProjectsDir: URL, workbuddyProjectsDir: URL, antigravityDB: URL? = nil) {
+    init(codexHome: URL, claudeProjectsDir: URL, workbuddyProjectsDir: URL, antigravityDB: URL? = nil, disabled: Set<String> = []) {
+        self.disabled = disabled
         self.antigravityDB = antigravityDB
         self.codexHome = codexHome
         sessionsDir = codexHome.appendingPathComponent("sessions")
         self.claudeProjectsDir = claudeProjectsDir
         self.workbuddyProjectsDir = workbuddyProjectsDir
-        loadTitles()
+        if !disabled.contains("codex") { loadTitles() }
         publishedTitles = titles
     }
 
-    deinit {
+    deinit { stopEvents() }
+
+    private var watching = false
+    private func stopEvents() {
         if let stream = fseventStream {
+            fseventStream = nil
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
         }
     }
 
+    private var disabled: Set<String>
+
+    func setDisabled(_ providers: Set<String>) {
+        queue.async {
+            guard providers != self.disabled else { return }
+            self.disabled = providers
+            self.codexEventPaths.removeAll()
+            if self.watching {
+                self.stopEvents()
+                self.startFSEvents()
+            }
+            self.scanHistoryForEvents = true
+            self.reloadLocked(searchHistory: true)
+        }
+    }
+
     func start() {
-        queue.sync { startFSEvents() }
+        queue.sync { watching = true; startFSEvents() }
     }
 
     private func startFSEvents() {
         guard fseventStream == nil else { return }
         let fm = FileManager.default
         var watch: [String] = []
-        for dir in [sessionsDir, claudeProjectsDir, workbuddyProjectsDir] {
+        for (name, dir) in [("codex",sessionsDir), ("claude",claudeProjectsDir), ("workbuddy",workbuddyProjectsDir)] where !disabled.contains(name) {
             if fm.fileExists(atPath: dir.path) { watch.append(dir.resolvingSymlinksInPath().path) }
         }
-        if watch.isEmpty { watch.append(codexHome.resolvingSymlinksInPath().path) }
+        if watch.isEmpty && !disabled.contains("codex") { watch.append(codexHome.resolvingSymlinksInPath().path) }
+        guard !watch.isEmpty else { return }
         let paths = watch as CFArray
         let eventContext = MonitorEventContext(self)
         var context = FSEventStreamContext(
@@ -274,13 +299,13 @@ final class RolloutMonitor {
     private func mergeFileEvents(_ events: [(path: String, flags: FSEventStreamEventFlags)]) {
         let configuredRoot = sessionsDir.standardizedFileURL.path
         let resolvedRoot: String
-        if let resolved = realpath(configuredRoot, nil) {
+        if !disabled.contains("codex"), let resolved = realpath(configuredRoot, nil) {
             resolvedRoot = String(cString: resolved)
             free(resolved)
         } else {
             resolvedRoot = configuredRoot
         }
-        for (path, flags) in events {
+        for (path, flags) in events where !disabled.contains("codex") {
             if flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 scanHistoryForEvents = true
             }
@@ -358,11 +383,11 @@ final class RolloutMonitor {
     @discardableResult
     private func reloadLocked(searchHistory: Bool = false) -> [ThreadState] {
         eventsPending = false
-        loadTitles()
+        if !disabled.contains("codex") { loadTitles() }
         let now = Date()
-        let subagentParents = scanCodex(now: now, searchHistory: searchHistory)
-        scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now)
-        scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now)
+        let subagentParents = disabled.contains("codex") ? [:] : scanCodex(now: now, searchHistory: searchHistory)
+        if !disabled.contains("claude") { scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now) }
+        if !disabled.contains("workbuddy") { scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now) }
 
         // Cleanup old files.
         if now.timeIntervalSince(lastCleanup) > 600 {
@@ -374,14 +399,15 @@ final class RolloutMonitor {
         }
 
         let snap = states.values.lazy.filter { s in
+            if self.disabled.contains(s.provider.rawValue) { return false }
             if s.provider == .codex {
                 return (s.originator == "Codex Desktop" || s.originator == "pass") && !s.sourceIsDict
             }
             return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
         }.map { $0.detachedCopy() }
-        let published = Array(snap) + AntigravityProvider.sessions(at: antigravityDB)
-        var currentTitles = titles
-        for state in states.values where !state.customTitle.isEmpty && currentTitles[state.threadId] == nil {
+        let published = Array(snap) + (disabled.contains("antigravity") ? [] : AntigravityProvider.sessions(at: antigravityDB))
+        var currentTitles = disabled.contains("codex") ? [:] : titles
+        for state in states.values where !disabled.contains(state.provider.rawValue) && !state.customTitle.isEmpty && currentTitles[state.threadId] == nil {
             currentTitles[state.threadId] = state.customTitle
         }
         stateLock.lock()

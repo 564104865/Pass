@@ -1,3 +1,4 @@
+import SwiftUI
 import AppKit
 import ServiceManagement
 import UserNotifications
@@ -10,12 +11,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isPrompting = false {
         didSet { if oldValue != isPrompting { scheduleDashboardRefresh() } }
     }
-    private let dashboard = DashboardWindow()
+    let dashboard = DashboardWindow()
     private let insights = SessionInsights()
     private var dashboardRefreshPending = false
-    private var settingsWindow: NSWindow?
+    var settingsWindow: NSWindow?
     private var lastHandoffNote: String = ""
-    private var fallbackMessage: String?
+    var fallbackMessage: String?
     @objc private func copyFallback() {
         guard let text = fallbackMessage else { return }
         let pb = NSPasteboard.general
@@ -26,19 +27,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // Settings controls
-    private var modePopup: NSPopUpButton?
-    private var thresholdField: NSTextField?
-    private var thresholdUnit: NSTextField?
-    private var displayPopup: NSPopUpButton?
-    private var statusSourcePopup: NSPopUpButton?
-    private var templateView: NSTextView?
-    private var summaryCheck: NSButton?
-    private var historyCheck: NSButton?
-    private var projectCheck: NSButton?
-    private var retentionPopup: NSPopUpButton?
-    private var strategyPopup: NSPopUpButton?
-    private var codexViaPopup: NSPopUpButton?
     private var sessions = SessionList()
     private let coordinator = HandoffCoordinator()
     private var nextScan = Date.distantPast
@@ -55,7 +43,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var checking = Set<String>()
     private var nextCheck = Date.distantPast
     private let logLock = NSLock()
-    private var loginCheck: NSButton?
+    private let daily = DailyUsage()
+    private let overview = NSPopover()
+    private var disabled = Set<String>()
+
+    func applyProviderSettings() {
+        disabled = Set(UserDefaults.standard.stringArray(forKey: "disabledProviders") ?? [])
+        dashboard.model.disabled = Set(disabled.compactMap { ProviderKind(rawValue: $0)?.displayName })
+        threads.removeAll { disabled.contains($0.provider.rawValue) }
+        daily.stopMonitoring(disabled)
+        monitor.setDisabled(disabled)
+        scheduleDashboardRefresh()
+    }
     private var hasScanned = false
     private var archivedKeys: Set<String> = []
 
@@ -80,11 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         archivedKeys = Set(UserDefaults.standard.stringArray(forKey: Prefs.archivedSessions) ?? [])
         monitor.onUpdate = { [weak self] snap in
             guard let self else { return }
-            self.threads = self.sessions.update(snap)
+            self.threads = self.sessions.update(snap).filter { !self.disabled.contains($0.provider.rawValue) }
+            self.daily.observe(snap.filter { !self.disabled.contains($0.provider.rawValue) && !self.isArchived($0) })
             self.insights.observe(self.threads.filter { $0.provider.supportsAutoHandoff && !self.isArchived($0) })
             self.hasScanned = true
             self.refreshUI()
         }
+        applyProviderSettings()
         monitor.start()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rescan),
             name: NSWorkspace.didWakeNotification, object: nil)
@@ -148,12 +149,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.reload()
     }
 
+    @objc private func showOverview() {
+        guard let button = statusItem.button, NSApp.modalWindow == nil else { return }
+        overview.behavior = .transient
+        overview.contentViewController = NSHostingController(rootView: QuickOverview(model: dashboard.model) { [weak self] id in
+            guard let self else { return }
+            self.overview.performClose(nil)
+            self.openDashboard()
+            DispatchQueue.main.async { self.dashboard.model.focusID = id }
+        })
+        overview.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        reloadDashboard()
+    }
+
     @objc private func toggleShortcut() {
         dashboard.toggleShortcut()
     }
 
     private func scheduleDashboardRefresh() {
-        guard dashboard.visible, !dashboardRefreshPending else { return }
+        guard dashboard.visible || overview.isShown, !dashboardRefreshPending else { return }
         dashboardRefreshPending = true
         DispatchQueue.main.async { [weak self] in
             self?.dashboardRefreshPending = false
@@ -162,8 +176,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func reloadDashboard() {
-        guard dashboard.visible else { return }
+        guard dashboard.visible || overview.isShown else { return }
         let live = threads.filter { !$0.threadId.isEmpty && $0.provider != .zcode && !isArchived($0) }
+        let sources: [(ProviderKind, URL?)] = [(.codex, monitor.sessionsDir), (.claude, monitor.claudeProjectsDir),
+            (.workbuddy, monitor.workbuddyProjectsDir), (.antigravity, monitor.antigravityDB)]
+        dashboard.model.missingSources = Set(sources.compactMap { provider, url in
+            guard !disabled.contains(provider.rawValue), let url else { return nil }
+            return FileManager.default.isReadableFile(atPath: url.path) ? nil : provider.displayName
+        })
+        dashboard.model.days = daily.totals()
         dashboard.model.reload(live, insights: insights, coordinator: coordinator, deliveries: deliveries,
                                locked: isPrompting, title: displayName(for:), project: projectPath)
     }
@@ -222,6 +243,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: nil)
         center.target = self
         menu.addItem(center)
+        let quick = NSMenuItem(title: dashboard.model.text("快速概览…", "Quick Overview…"), action: #selector(showOverview), keyEquivalent: "")
+        quick.image = NSImage(systemSymbolName: "chart.bar", accessibilityDescription: nil)
+        quick.target = self
+        menu.addItem(quick)
         let shortcut = NSMenuItem(title: dashboard.model.text("全局快捷键  ⌃⌥⌘P", "Global shortcut  ⌃⌥⌘P"),
                                   action: #selector(toggleShortcut), keyEquivalent: "")
         shortcut.target = self
@@ -507,7 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    private func refreshUI() {
+    func refreshUI() {
         scheduleDashboardRefresh()
         guard let button = statusItem?.button else { return }
         let live = threads.filter { $0.window > 0 && $0.provider != .zcode && !isArchived($0) }
@@ -605,13 +630,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func clearHistory() {
         let alert = NSAlert()
-        alert.messageText = dashboard.model.text("清空交接历史、趋势与接续关系？", "Clear handoff history, trends and session links?")
+        alert.messageText = dashboard.model.text("清空交接历史、趋势、每日统计与接续关系？", "Clear handoff history, trends, daily totals and session links?")
         alert.informativeText = dashboard.model.text("保留收藏、置顶和待投递记录。", "Favorites, pins and pending deliveries will be kept.")
         alert.addButton(withTitle: dashboard.model.text("取消", "Cancel"))
         alert.addButton(withTitle: dashboard.model.text("清空", "Clear"))
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         coordinator.clearHistory()
         insights.clearHistory()
+        daily.clearHistory()
         scheduleDashboardRefresh()
     }
     @MainActor @objc private func editRules() {
@@ -1071,7 +1097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func checkDeliveries() {
-        guard !deliveries.isEmpty, nextCheck <= Date() else { return }
+        guard !disabled.contains("codex"), !deliveries.isEmpty, nextCheck <= Date() else { return }
         nextCheck = Date().addingTimeInterval(5)
         for (key, entry) in deliveries {
             guard entry.phase != .failed, !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
@@ -1082,8 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let result = updated
                 DispatchQueue.main.async {
                     self.checking.remove(key)
-                    guard self.deliveries[key]?.id == entry.id else { return }
+                    guard !self.disabled.contains("codex"), self.deliveries[key]?.id == entry.id else { return }
                     if phase == .started {
+                        self.sessions.markStarted(key)
                         if let token = entry.destinationToken {
                             self.insights.linkConfirmed(from: key, destinationToken: token)
                         }
@@ -1157,7 +1184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshUI()
     }
 
-    private let statusSourceValues = ["auto", "codex", "claude", "workbuddy"]
+    let statusSourceValues = ["auto", "codex", "claude", "workbuddy"]
 
     @objc private func selectStatusSource(_ sender: NSMenuItem) {
         let idx = max(0, min(statusSourceValues.count - 1, sender.tag))
@@ -1189,324 +1216,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
-    }
-
-    // MARK: - Settings window
-
-    @objc private func openSettings() {
-        if let w = settingsWindow, w.isVisible {
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 598),
-                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "Pass 设置"
-        w.isReleasedWhenClosed = false
-        w.center()
-        settingsWindow = w
-
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 5
-        root.edgeInsets = NSEdgeInsets(top: 14, left: 20, bottom: 14, right: 20)
-        root.translatesAutoresizingMaskIntoConstraints = false
-        w.contentView = root
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: w.contentView!.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: w.contentView!.trailingAnchor),
-            root.topAnchor.constraint(equalTo: w.contentView!.topAnchor),
-            root.bottomAnchor.constraint(equalTo: w.contentView!.bottomAnchor),
-        ])
-
-        // Trigger mode
-        let modeRow = NSStackView()
-        modeRow.orientation = .horizontal
-        modeRow.spacing = 8
-        let modeLabel = NSTextField(labelWithString: "触发方式：")
-        let mode = NSPopUpButton()
-        mode.addItems(withTitles: ["剩余窗口比例", "剩余 tokens", "上下文窗口总值（累计 tokens）"])
-        let curMode = UserDefaults.standard.string(forKey: Prefs.triggerMode) ?? "totalTokens"
-        mode.selectItem(at: curMode == "remainingTokens" ? 1 : (curMode == "totalTokens" ? 2 : 0))
-        mode.target = self
-        mode.action = #selector(settingsModeChanged)
-        modePopup = mode
-        modeRow.addArrangedSubview(modeLabel)
-        modeRow.addArrangedSubview(mode)
-        root.addArrangedSubview(modeRow)
-
-        // Threshold
-        let thRow = NSStackView()
-        thRow.orientation = .horizontal
-        thRow.spacing = 8
-        let thLabel = NSTextField(labelWithString: "触发阈值：")
-        let field = NSTextField(string: "")
-        field.widthAnchor.constraint(equalToConstant: 110).isActive = true
-        thresholdField = field
-        let unit = NSTextField(labelWithString: "%")
-        thresholdUnit = unit
-        thRow.addArrangedSubview(thLabel)
-        thRow.addArrangedSubview(field)
-        thRow.addArrangedSubview(unit)
-        root.addArrangedSubview(thRow)
-
-        // Display mode
-        let dispRow = NSStackView()
-        dispRow.orientation = .horizontal
-        dispRow.spacing = 8
-        let dispLabel = NSTextField(labelWithString: "菜单栏显示：")
-        let disp = NSPopUpButton()
-        disp.addItems(withTitles: ["只显示剩余百分比（余46%）", "剩余 / 窗口（余92k/200k）", "模型 + 剩余（DS 余92k）"])
-        disp.selectItem(at: UserDefaults.standard.integer(forKey: Prefs.displayMode))
-        displayPopup = disp
-        dispRow.addArrangedSubview(dispLabel)
-        dispRow.addArrangedSubview(disp)
-        root.addArrangedSubview(dispRow)
-
-        // Status bar source
-        let srcRow = NSStackView()
-        srcRow.orientation = .horizontal
-        srcRow.spacing = 8
-        let srcLabel = NSTextField(labelWithString: "状态栏来源：")
-        let src = NSPopUpButton()
-        src.addItems(withTitles: ["自动（剩余最少的一个）", "Codex", "Claude Code", "WorkBuddy"])
-        let curSrc = UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
-        src.selectItem(at: statusSourceValues.firstIndex(of: curSrc) ?? 0)
-        statusSourcePopup = src
-        srcRow.addArrangedSubview(srcLabel)
-        srcRow.addArrangedSubview(src)
-        root.addArrangedSubview(srcRow)
-
-        // Handoff strategy
-        let stratRow = NSStackView()
-        stratRow.orientation = .horizontal
-        stratRow.spacing = 8
-        let stratLabel = NSTextField(labelWithString: "交接方式：")
-        let strat = NSPopUpButton()
-        strat.addItems(withTitles: ["摘要接续：新建会话，摘要作首条消息", "续接原会话：不新建，唤醒原会话继续"])
-        strat.toolTip = "摘要接续：Zed New From Summary 式，新建会话并把结构化摘要作为首条消息；续接原会话：不新建，直接唤醒原会话继续（靠工具自带压缩）。"
-        strat.selectItem(at: (UserDefaults.standard.string(forKey: Prefs.handoffStrategy) ?? "summary") == "resume" ? 1 : 0)
-        strategyPopup = strat
-        stratRow.addArrangedSubview(stratLabel)
-        stratRow.addArrangedSubview(strat)
-        root.addArrangedSubview(stratRow)
-
-        // Codex new-thread creation mode
-        let viaRow = NSStackView()
-        viaRow.orientation = .horizontal
-        viaRow.spacing = 8
-        let viaLabel = NSTextField(labelWithString: "Codex 新线程：")
-        let via = NSPopUpButton()
-        via.addItems(withTitles: ["Pass 直建并交给桌面端续跑", "旧会话转交（codex queue）"])
-        via.toolTip = "Pass 直建：app-server 新建线程 + 队列唤醒，不经过旧会话模型；旧会话转交：codex queue 让旧线程新建 Thread。"
-        via.selectItem(at: (UserDefaults.standard.string(forKey: Prefs.codexHandoffVia) ?? "appserver") == "queue" ? 1 : 0)
-        codexViaPopup = via
-        viaRow.addArrangedSubview(viaLabel)
-        viaRow.addArrangedSubview(via)
-        root.addArrangedSubview(viaRow)
-
-        // Template
-        let tplLabel = NSTextField(labelWithString: "交接消息模板（变量：{rem_pct} {window} {remaining} {pct} {used} {thread_id} {title} {project} {cwd}）：")
-        tplLabel.font = NSFont.systemFont(ofSize: 11)
-        tplLabel.lineBreakMode = .byTruncatingTail
-        tplLabel.widthAnchor.constraint(equalToConstant: 580).isActive = true
-        root.addArrangedSubview(tplLabel)
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.widthAnchor.constraint(equalToConstant: 580).isActive = true
-        scroll.heightAnchor.constraint(equalToConstant: 76).isActive = true
-        let tv = NSTextView()
-        tv.font = NSFont.systemFont(ofSize: 13)
-        tv.isRichText = false
-        tv.string = UserDefaults.standard.string(forKey: Prefs.messageTemplate) ?? Prefs.defaultTemplate
-        tv.autoresizingMask = [.width]
-        scroll.documentView = tv
-        templateView = tv
-        root.addArrangedSubview(scroll)
-
-        // Checkboxes
-        root.addArrangedSubview(NSTextField(labelWithString: "达到阈值时始终询问。仅点击「立即交接此会话」可跳过确认。"))
-
-        let summary = NSButton(checkboxWithTitle: "保存交接摘要文件（默认仅存放在 Pass 应用数据目录）", target: nil, action: nil)
-        summary.state = UserDefaults.standard.bool(forKey: Prefs.generateSummary) ? .on : .off
-        summaryCheck = summary
-        root.addArrangedSubview(summary)
-        let sharing = NSButton(checkboxWithTitle: "附带历史对话与 Git 状态（关闭后不保存摘要）", target: nil, action: nil)
-        sharing.state = UserDefaults.standard.bool(forKey: Privacy.history) ? .on : .off
-        historyCheck = sharing
-        root.addArrangedSubview(sharing)
-        let local = NSButton(checkboxWithTitle: "改存项目 .omo/handoffs（可能被 Git 跟踪，不自动清理）", target: nil, action: nil)
-        local.state = UserDefaults.standard.bool(forKey: Privacy.project) ? .on : .off
-        projectCheck = local
-        root.addArrangedSubview(local)
-        let retention = NSPopUpButton()
-        retention.addItems(withTitles: ["私有摘要保留 7 天", "私有摘要保留 30 天", "私有摘要保留 90 天", "不自动清理"])
-        retention.selectItem(at: [7,30,90,0].firstIndex(of: UserDefaults.standard.integer(forKey: Privacy.retention)) ?? 1)
-        retentionPopup = retention
-        root.addArrangedSubview(retention)
-
-        let login = NSButton(checkboxWithTitle: "登录时自动启动", target: nil, action: nil)
-        login.state = loginItemEnabled() ? .on : .off
-        loginCheck = login
-        root.addArrangedSubview(login)
-
-        // Buttons
-        let btnRow = NSStackView()
-        btnRow.orientation = .horizontal
-        btnRow.spacing = 10
-        let saveBtn = NSButton(title: "保存", target: self, action: #selector(saveSettings))
-        saveBtn.bezelStyle = .rounded
-        saveBtn.keyEquivalent = "\r"
-        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancelSettings))
-        cancelBtn.bezelStyle = .rounded
-        cancelBtn.keyEquivalent = "\u{1b}"
-        let resetBtn = NSButton(title: "恢复默认", target: self, action: #selector(resetSettings))
-        resetBtn.bezelStyle = .rounded
-        btnRow.addArrangedSubview(resetBtn)
-        btnRow.addArrangedSubview(NSView())
-        btnRow.addArrangedSubview(cancelBtn)
-        btnRow.addArrangedSubview(saveBtn)
-        btnRow.widthAnchor.constraint(equalToConstant: 580).isActive = true
-        root.addArrangedSubview(btnRow)
-
-        fillThresholdField()
-        root.layoutSubtreeIfNeeded()
-        let fitH = root.fittingSize.height
-        if fitH > 200 { w.setContentSize(NSSize(width: 620, height: ceil(fitH))) }
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func fillThresholdField() {
-        let idx = modePopup?.indexOfSelectedItem ?? 0
-        if idx == 1 {
-            thresholdField?.stringValue = String(UserDefaults.standard.integer(forKey: Prefs.remainingThreshold))
-            thresholdUnit?.stringValue = "tokens（剩余 ≤ 阈值时触发）"
-        } else if idx == 2 {
-            thresholdField?.stringValue = formatTokenThreshold(UserDefaults.standard.integer(forKey: Prefs.totalTokensThreshold))
-            thresholdUnit?.stringValue = "tokens（累计上下文 ≥ 阈值时触发，支持 9m / 900k）"
-        } else {
-            thresholdField?.stringValue = String(format: "%g", UserDefaults.standard.double(forKey: Prefs.remainingPctThreshold))
-            thresholdUnit?.stringValue = "%（剩余窗口占比 ≤ 阈值时触发）"
-        }
-    }
-
-    private func parseTokenCount(_ raw: String) -> Int? {
-        var s = raw.trimmingCharacters(in: .whitespaces).lowercased()
-            .replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "_", with: "")
-        var mult = 1.0
-        if s.hasSuffix("b") { mult = 1_000_000_000; s.removeLast() }
-        else if s.hasSuffix("m") { mult = 1_000_000; s.removeLast() }
-        else if s.hasSuffix("k") { mult = 1_000; s.removeLast() }
-        guard let v = Double(s), v > 0 else { return nil }
-        guard v * mult < Double(Int.max) else { return nil }
-        let n = Int(v * mult)
-        return n > 0 ? n : nil
-    }
-
-    private func formatTokenThreshold(_ n: Int) -> String {
-        if n >= 1_000_000 {
-            let m = Double(n) / 1_000_000.0
-            return m == floor(m) ? "\(Int(m))m" : String(format: "%gm", m)
-        }
-        if n >= 1000 && n % 1000 == 0 { return "\(n / 1000)k" }
-        return "\(n)"
-    }
-
-    @objc private func settingsModeChanged() {
-        fillThresholdField()
-    }
-
-    @objc private func saveSettings() {
-        let modeIdx = modePopup?.indexOfSelectedItem ?? 0
-        let raw = thresholdField?.stringValue.trimmingCharacters(in: .whitespaces) ?? ""
-        let modeName: String
-        if modeIdx == 1 {
-            guard let v = Int(raw), v > 0 else { showError("请输入大于 0 的剩余 tokens 整数"); return }
-            UserDefaults.standard.set(v, forKey: Prefs.remainingThreshold)
-            modeName = "remainingTokens"
-        } else if modeIdx == 2 {
-            guard let v = parseTokenCount(raw), v > 0 else { showError("请输入大于 0 的累计 tokens，例如 9m 或 9000000"); return }
-            UserDefaults.standard.set(v, forKey: Prefs.totalTokensThreshold)
-            modeName = "totalTokens"
-        } else {
-            guard let v = Double(raw), v > 0, v <= 100 else { showError("请输入 0–100 之间的百分比"); return }
-            UserDefaults.standard.set(v, forKey: Prefs.remainingPctThreshold)
-            modeName = "remainingPct"
-        }
-        UserDefaults.standard.set(modeName, forKey: Prefs.triggerMode)
-        UserDefaults.standard.set(displayPopup?.indexOfSelectedItem ?? 1, forKey: Prefs.displayMode)
-        UserDefaults.standard.set((strategyPopup?.indexOfSelectedItem ?? 0) == 1 ? "resume" : "summary", forKey: Prefs.handoffStrategy)
-        UserDefaults.standard.set((codexViaPopup?.indexOfSelectedItem ?? 0) == 1 ? "queue" : "appserver", forKey: Prefs.codexHandoffVia)
-        let srcIdx = max(0, min(statusSourceValues.count - 1, statusSourcePopup?.indexOfSelectedItem ?? 0))
-        UserDefaults.standard.set(statusSourceValues[srcIdx], forKey: Prefs.statusSource)
-        let tpl = templateView?.string.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        UserDefaults.standard.set(tpl.isEmpty ? Prefs.defaultTemplate : tpl, forKey: Prefs.messageTemplate)
-        UserDefaults.standard.set(summaryCheck?.state == .on, forKey: Prefs.generateSummary)
-
-        UserDefaults.standard.set(historyCheck?.state == .on, forKey: Privacy.history)
-        UserDefaults.standard.set(projectCheck?.state == .on, forKey: Privacy.project)
-        UserDefaults.standard.set([7,30,90,0][retentionPopup?.indexOfSelectedItem ?? 1], forKey: Privacy.retention)
-        fallbackMessage = nil
-        let wantLogin = loginCheck?.state == .on
-        if wantLogin != loginItemEnabled() {
-            do {
-                if wantLogin {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
-            } catch {
-                log("login item update failed: \(error)")
-            }
-        }
-        refreshUI()
-        settingsWindow?.close()
-        settingsWindow = nil
-    }
-
-    @objc private func cancelSettings() {
-        settingsWindow?.close()
-        settingsWindow = nil
-    }
-
-    @objc private func resetSettings() {
-        TriggerRules.reset()
-        UserDefaults.standard.set("totalTokens", forKey: Prefs.triggerMode)
-        UserDefaults.standard.set(12.0, forKey: Prefs.remainingPctThreshold)
-        UserDefaults.standard.set(30000, forKey: Prefs.remainingThreshold)
-        UserDefaults.standard.set(9_000_000, forKey: Prefs.totalTokensThreshold)
-        UserDefaults.standard.set(1, forKey: Prefs.displayMode)
-        UserDefaults.standard.set("auto", forKey: Prefs.statusSource)
-        UserDefaults.standard.set("summary", forKey: Prefs.handoffStrategy)
-        UserDefaults.standard.set("appserver", forKey: Prefs.codexHandoffVia)
-        UserDefaults.standard.set(Prefs.defaultTemplate, forKey: Prefs.messageTemplate)
-        UserDefaults.standard.set(true, forKey: Prefs.generateSummary)
-        modePopup?.selectItem(at: 2)
-        displayPopup?.selectItem(at: 1)
-        statusSourcePopup?.selectItem(at: 0)
-        strategyPopup?.selectItem(at: 0)
-        codexViaPopup?.selectItem(at: 0)
-        templateView?.string = Prefs.defaultTemplate
-        summaryCheck?.state = .on
-        historyCheck?.state = .on
-        projectCheck?.state = .off
-        retentionPopup?.selectItem(at: 1)
-        fillThresholdField()
-    }
-
-    private func loginItemEnabled() -> Bool {
-        return SMAppService.mainApp.status == .enabled
-    }
-
-    private func showError(_ text: String) {
-        let a = NSAlert()
-        a.messageText = "设置无效"
-        a.informativeText = text
-        a.runModal()
     }
 
     // MARK: - Formatting & logging

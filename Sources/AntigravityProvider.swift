@@ -17,9 +17,10 @@ enum AntigravityProvider {
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [] }
         sqlite3_busy_timeout(db, 50)
         sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 2_000_000)
+        let hasSteps = sqlite3_table_column_metadata(db, nil, "conversation_summaries", "step_count", nil, nil, nil, nil, nil) == SQLITE_OK
         let query = """
             SELECT conversation_id, substr(title,1,256), substr(workspace_uris,1,8192),
-                   unixepoch(last_modified_time), not_fully_idle
+                   unixepoch(last_modified_time), not_fully_idle, \(hasSteps ? "step_count" : "NULL")
             FROM conversation_summaries
             WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0
             ORDER BY last_modified_time DESC LIMIT 100
@@ -46,6 +47,7 @@ enum AntigravityProvider {
             if sqlite3_column_type(stmt, 3) != SQLITE_NULL {
                 t.lastActivity = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
             }
+            if sqlite3_column_type(stmt, 5) == SQLITE_INTEGER { t.stepCount = max(0, Int(sqlite3_column_int64(stmt, 5))) }
             if sqlite3_column_int(stmt, 4) == 1 { t.lastEvent = "task_started" }
             result.append(t)
         }

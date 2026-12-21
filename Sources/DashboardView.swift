@@ -12,137 +12,78 @@ struct DashboardView: View {
     @State private var sortByRemaining = false
     @State private var trend: Trend = .context
 
+    @State private var platform = ""
+    @FocusState private var searching: Bool
+    @Environment(\.colorScheme) private var scheme
+    private var ink: Color { scheme == .dark ? Color(red: 0.55, green: 0.57, blue: 1) : Color(red: 0.32, green: 0.33, blue: 0.87) }
+
     var body: some View {
         let rows = visibleRows
         let groups = projectGroups(rows)
         let firstID = groups.first?.rows.first?.id
-        return VStack(spacing: 0) {
-            header
-            Divider()
-            HSplitView {
-                sidebar.frame(minWidth: 165, idealWidth: 182, maxWidth: 220)
-                sessions(groups)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .frame(minWidth: 305, idealWidth: 350, maxWidth: 460)
-                detail.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
-            }
+        return HSplitView {
+            sessions(groups)
+                .frame(minWidth: 314, idealWidth: 354, maxWidth: 430)
+                .background(scheme == .dark ? Color(white: 0.125) : Color(red: 0.964, green: 0.967, blue: 0.978))
+            detail.frame(minWidth: 475, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 1000, minHeight: 620)
+        .frame(minWidth: 850, minHeight: 575)
+        .tint(ink)
         .environment(\.locale, Locale(identifier: model.english ? "en" : "zh-Hans"))
         .onAppear { reconcileSelection(rows.map(\.id), firstID: firstID) }
         .onChange(of: rows.map(\.id)) { ids in reconcileSelection(ids, firstID: firstID) }
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "rectangle.split.3x1")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 30, height: 30)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-                .accessibilityHidden(true)
-            Text(tr("Session Center", "会话中心"))
-                .font(.title3.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button { model.send(.refresh) } label: {
-                Label(tr("Refresh", "刷新"), systemImage: "arrow.clockwise")
-            }
-            Button { model.send(.settings) } label: {
-                Label(tr("Settings", "设置"), systemImage: "gearshape")
-            }
-            Menu {
-                Button(tr("Check for Updates", "检查更新")) { model.send(.update) }
-                Button(model.english ? "切换至中文" : "Switch to English") { model.send(.language) }
-            } label: {
-                Label(tr("More", "更多"), systemImage: "ellipsis.circle")
-            }
-            .fixedSize()
+        .onChange(of: model.focusID) { id in
+            guard let id else { return }
+            query = ""
+            platform = ""
+            filter = .all
+            showingHistory = false
+            selection = id
+            model.focusID = nil
         }
-        .controlSize(.regular)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 9)
-        .background(.bar)
+        .onChange(of: model.findRequested) { _ in searching = true }
+        .onChange(of: model.historyRequested) { _ in showingHistory.toggle() }
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            VStack(alignment: .leading, spacing: 3) {
-                sidebarHeading(tr("Library", "会话库"))
-                ForEach(SessionFilter.allCases) { item in
-                    sidebarButton(
-                        item.title(english: model.english),
-                        icon: item.icon,
-                        count: model.rows.lazy.filter(item.includes).count,
-                        selected: !showingHistory && filter == item
-                    ) {
-                        showingHistory = false
-                        filter = item
+    private var library: some View {
+        HStack(spacing: 9) {
+            Menu {
+                Picker(tr("Sessions", "会话"), selection: $filter) {
+                    ForEach(SessionFilter.allCases) { item in
+                        Label(item.title(english: model.english), systemImage: item.icon).tag(item)
                     }
                 }
+            } label: {
+                Text(filter.title(english: model.english)).font(.system(size: 16, weight: .bold))
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 3) {
-                sidebarHeading(tr("Activity", "活动"))
-                sidebarButton(
-                    tr("Handoff History", "交接历史"),
-                    icon: "clock.arrow.circlepath",
-                    count: nil,
-                    selected: showingHistory
-                ) { showingHistory = true }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .padding(.top, 4)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial)
-    }
-
-    private func sidebarHeading(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.bottom, 4)
-    }
-
-    private func sidebarButton(
-        _ title: String, icon: String, count: Int?, selected: Bool, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .frame(width: 16)
-                Text(title).lineLimit(1)
-                Spacer(minLength: 0)
-                if let count {
-                    Text(count.formatted())
-                        .monospacedDigit()
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14))
-                }
+            .menuStyle(.borderlessButton).fixedSize().onChange(of: filter) { _ in showingHistory = false }
+            Spacer()
+            ForEach(["Codex","Claude Code","WorkBuddy","Antigravity"], id: \.self) { name in
+                let count = model.rows.filter { $0.provider == name }.count
+                let disabled = model.disabled.contains(name)
+                Button {
+                    platform = platform == name ? "" : name
+                    showingHistory = false
+                } label: {
+                    providerIcon(name, size: 22)
+                        .opacity(disabled || (!platform.isEmpty && name != platform) ? 0.38 : 1)
+                        .padding(3)
+                        .background(platform == name ? ink.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                }.buttonStyle(.plain)
+                .help(name + " · " + (disabled ? tr("Disabled", "已停用") : tr("\(count) sessions", "\(count) 个会话")))
+                .accessibilityLabel(name)
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .padding(.horizontal, 17).padding(.top, 16)
     }
 
     private func sessions(_ groups: [ProjectGroup]) -> some View {
         VStack(spacing: 0) {
+            library
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField(tr("Search sessions", "搜索会话"), text: $query)
-                    .textFieldStyle(.plain)
+                    .textFieldStyle(.plain).focused($searching)
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -164,11 +105,21 @@ struct DashboardView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .padding(9)
-            Divider()
+            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            if !platform.isEmpty {
+                Button { platform = "" } label: {
+                    Label(platform + (model.disabled.contains(platform) ? tr(" · Disabled", " · 已停用") : ""), systemImage: "xmark.circle.fill")
+                }.buttonStyle(.plain).foregroundStyle(ink).padding(.bottom, 8)
+            }
 
-            if groups.isEmpty {
+            if !platform.isEmpty && (model.disabled.contains(platform) || model.missingSources.contains(platform)) {
+                VStack(spacing: 14) {
+                    providerIcon(platform, size: 44)
+                    Text(model.disabled.contains(platform) ? tr("Monitoring disabled", "监控已关闭") : tr("Data source unavailable", "未找到可读的数据源"))
+                    Button(tr("Settings", "设置")) { model.send(.settings) }
+                }.frame(maxHeight: .infinity)
+            } else if groups.isEmpty {
                 emptyState(
                     query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? tr("No sessions", "暂无会话") : tr("No matching sessions", "没有匹配的会话"),
@@ -180,7 +131,7 @@ struct DashboardView: View {
                         ForEach(groups) { group in
                             Section {
                                 ForEach(group.rows) { row in
-                                    sessionRow(row).id(row.id).tag(row.id)
+                                    sessionRow(row).id(row.id).tag(row.id).listRowSeparator(.hidden)
                                 }
                             } header: {
                                 HStack(spacing: 6) {
@@ -199,6 +150,7 @@ struct DashboardView: View {
                         }
                     }
                     .listStyle(.inset(alternatesRowBackgrounds: false))
+                    .scrollContentBackground(.hidden)
                     .onChange(of: selection) { id in
                         if let id { proxy.scrollTo(id) }
                     }
@@ -210,11 +162,11 @@ struct DashboardView: View {
 
     private func sessionRow(_ row: DashboardRow) -> some View {
         HStack(spacing: 8) {
-            providerIcon(row.provider, size: 26)
+            providerIcon(row.provider, size: 30)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Text(sessionTitle(row))
-                        .font(.callout.weight(.semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     if row.favorite {
@@ -225,15 +177,17 @@ struct DashboardView: View {
                         Image(systemName: "pin.fill").font(.caption)
                             .accessibilityLabel(tr("Pinned", "已置顶"))
                     }
-                    Text(row.activity, style: .relative)
+                    Group {
+                        if row.activity == .distantPast { Text("—") }
+                        else if row.activity.timeIntervalSinceNow > -60 { Text(tr("Now","刚刚")) }
+                        else { Text(row.activity, format: .relative(presentation: .numeric, unitsStyle: .narrow)) }
+                    }
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .layoutPriority(1)
                 }
                 HStack(spacing: 5) {
-                    Text(row.provider)
-                    Text("·").accessibilityHidden(true)
                     Image(systemName: statusIcon(row))
                         .foregroundStyle(statusColor(row))
                         .accessibilityHidden(true)
@@ -249,7 +203,7 @@ struct DashboardView: View {
                 .lineLimit(1)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 9)
         .contentShape(Rectangle())
     }
 
@@ -280,10 +234,13 @@ struct DashboardView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
-                            Text(tr("Handoff History", "交接历史")).font(.title2.weight(.semibold))
+                            Text(tr("Activity", "使用记录")).font(.title2.weight(.semibold))
                             Spacer()
                             Button(tr("Clear History", "清除历史")) { model.send(.clearHistory) }
                         }
+                        Text(tr("All sessions · 7 days","全部会话 · 近 7 天")).font(.headline)
+                        dailyChart
+                        Text(tr("Handoff History", "交接历史")).font(.headline)
                         historyEntries(model.history)
                     }
                     .padding(20)
@@ -293,9 +250,16 @@ struct DashboardView: View {
             } else if let row = selectedRow {
                 VStack(spacing: 0) {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 26) {
                             sessionHeader(row)
                             if isAntigravity(row) {
+                                HStack {
+                                    if let steps = row.stepCount { metric(tr("Steps", "会话步骤"), steps) }
+                                    VStack(alignment: .leading) {
+                                        Text(row.activity, style: .date).font(.headline)
+                                        Text(tr("Last activity", "最近活动")).foregroundStyle(.secondary)
+                                    }
+                                }
                                 Text(tr(
                                     "Session metadata only. Copy the handoff into a new chat.",
                                     "仅提供会话信息，可复制交接指令到新会话。"
@@ -306,11 +270,11 @@ struct DashboardView: View {
                                 usageCard(row)
                                 trendCard(row)
                             }
-                            linksCard(row)
-                            card(tr("Session History", "会话历史")) { historyEntries(row.history) }
+                            if !row.links.isEmpty { linksCard(row) }
+                            if !row.history.isEmpty { card(tr("Session History", "会话历史")) { historyEntries(row.history) } }
                         }
-                        .padding(16)
-                        .frame(maxWidth: 900)
+                        .padding(32)
+                        .frame(maxWidth: 800)
                         .frame(maxWidth: .infinity)
                     }
                     .id(row.id)
@@ -321,14 +285,14 @@ struct DashboardView: View {
                 emptyState(tr("Select a session", "选择一个会话"), icon: "rectangle.split.2x1")
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
     private func sessionHeader(_ row: DashboardRow) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 5) {
                 Text(sessionTitle(row))
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 23, weight: .bold))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
@@ -388,7 +352,7 @@ struct DashboardView: View {
                 .foregroundStyle(active ? Color.accentColor : Color.primary)
                 .frame(minWidth: 21)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain).foregroundStyle(.secondary)
         .help(title)
         .accessibilityLabel(title)
     }
@@ -420,9 +384,9 @@ struct DashboardView: View {
             .buttonStyle(.borderedProminent)
             .disabled(row.busy)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(.bar)
+        .controlSize(.large)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
     }
 
     private func sendSessionAction(_ action: DashboardAction, id: DashboardRow.ID) {
@@ -431,32 +395,40 @@ struct DashboardView: View {
     }
 
     private func usageCard(_ row: DashboardRow) -> some View {
-        card(tr("Context Usage", "上下文用量")) {
+        VStack(alignment: .leading, spacing: 21) {
             if let fraction = usageFraction(row) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(usagePercentage(fraction))
-                        .font(.title.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(usageColor(fraction))
-                    Spacer()
-                    Text("\(max(0, row.used).formatted()) / \(row.window.formatted())")
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 24) {
+                    ZStack {
+                        Circle().stroke(usageColor(fraction).opacity(0.12), lineWidth: 10)
+                        Circle().trim(from: 0, to: min(1, fraction))
+                            .stroke(AngularGradient(colors: [usageColor(fraction).opacity(0.55),usageColor(fraction)], center: .center),
+                                    style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        VStack(spacing: 1) {
+                            Text(usagePercentage(fraction)).font(.system(size: 22, weight: .bold, design: .rounded))
+                            Text(tr("Used","已用")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(width: 92,height: 92).padding(6)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(tr("Context remaining", "剩余上下文")).foregroundStyle(.secondary)
+                        Text(max(0,row.window - row.used).formatted())
+                            .font(.system(size: 32, weight: .semibold, design: .rounded))
+                        Text(tr("\(row.used.formatted()) used of \(row.window.formatted()) tokens",
+                                "已用 \(row.used.formatted()) / \(row.window.formatted()) tokens"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
-                usageBar(fraction, height: 6)
-                    .accessibilityHidden(true)
-            } else {
-                Text(tr("Context window unavailable", "暂无上下文窗口数据"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            } else { Text(tr("Context window unavailable", "暂无上下文窗口数据")) }
             Divider()
-            HStack(alignment: .top, spacing: 12) {
-                metric(tr("Total Tokens", "累计 Token"), row.total)
-                metric(tr("Requests", "请求"), row.requests)
-                metric(tr("Compactions", "压缩"), row.compactions)
+            HStack(spacing: 14) {
+                metric(tr("Total tokens", "累计 Token"),row.total)
+                metric(tr("Requests", "请求次数"),row.requests)
+                metric(tr("Compactions", "压缩次数"),row.compactions)
             }
         }
+        .padding(22)
+        .background(LinearGradient(colors: [ink.opacity(0.095), Color.cyan.opacity(0.055)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18))
     }
 
     private func isAntigravity(_ row: DashboardRow) -> Bool {
@@ -471,7 +443,7 @@ struct DashboardView: View {
     private func usageColor(_ fraction: Double) -> Color {
         if fraction >= 0.95 { return .red }
         if fraction >= 0.8 { return .orange }
-        return .accentColor
+        return ink
     }
 
     private func usagePercentage(_ fraction: Double) -> String {
@@ -506,7 +478,7 @@ struct DashboardView: View {
 
     private func metric(_ title: String, _ value: Int) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(value.formatted()).font(.headline.monospacedDigit())
+            Text(value.formatted()).font(.system(size: 18, weight: .semibold, design: .rounded))
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -514,62 +486,50 @@ struct DashboardView: View {
     }
 
     private func trendCard(_ row: DashboardRow) -> some View {
-        card(tr("Usage Trend", "用量趋势")) {
-            if row.samples.isEmpty {
-                Text(tr("No usage samples yet", "暂无用量采样"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text(trend == .daily ? tr("All sessions · 7 days","全部会话 · 近 7 天") : tr("Usage trend","用量趋势"))
+                    .font(.system(size: 15,weight: .semibold))
+                Spacer()
+                Picker(tr("Metric","指标"),selection: $trend) {
+                    Text(tr("Context","上下文")).tag(Trend.context)
+                    Text(tr("Total","累计")).tag(Trend.total)
+                    Text(tr("Daily","每日")).tag(Trend.daily)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            if trend == .daily {
+                dailyChart
+            } else if row.samples.count < 2 {
+                Text(tr("The trend appears after usage changes.", "用量变化后，此处将显示趋势。")).foregroundStyle(.secondary)
             } else {
-                Picker(tr("Metric", "指标"), selection: $trend) {
-                    Text(tr("Context", "上下文")).tag(Trend.context)
-                    Text(tr("Total Tokens", "累计 Token")).tag(Trend.total)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 250)
-                usageChart(row.samples.sorted { $0.date < $1.date })
+                usageChart(row.samples)
             }
         }
     }
 
-    private func usageChart(_ samples: [UsagePoint]) -> some View {
-        let date = tr("Time", "时间")
-        let tokens = tr("Tokens", "Token")
-        let context = tr("Used", "已用")
-        let limit = tr("Window", "窗口")
-        let singleWindowSample = samples.lazy.filter { $0.window > 0 }.prefix(2).count == 1
-
-        return Chart(samples) { sample in
-            if trend == .context {
-                if sample.window > 0 {
-                    LineMark(x: .value(date, sample.date), y: .value(tokens, sample.window), series: .value(tokens, limit))
-                        .foregroundStyle(by: .value(tokens, limit))
-                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                    if singleWindowSample {
-                        PointMark(x: .value(date, sample.date), y: .value(tokens, sample.window))
-                            .foregroundStyle(by: .value(tokens, limit))
-                    }
-                }
-                LineMark(x: .value(date, sample.date), y: .value(tokens, max(0, sample.used)), series: .value(tokens, context))
-                    .foregroundStyle(by: .value(tokens, context))
-                if samples.count == 1 {
-                    PointMark(x: .value(date, sample.date), y: .value(tokens, max(0, sample.used)))
-                        .foregroundStyle(by: .value(tokens, context))
-                }
-            } else {
-                LineMark(x: .value(date, sample.date), y: .value(tokens, max(0, sample.total)))
-                    .foregroundStyle(Color.accentColor)
-                if samples.count == 1 {
-                    PointMark(x: .value(date, sample.date), y: .value(tokens, max(0, sample.total)))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
+    private var dailyChart: some View {
+        VStack(alignment: .leading) {
+            Chart(model.days.indices, id: \.self) { i in
+                let day = model.days[i]
+                BarMark(x: .value("Day",day.day,unit: .day),y: .value("Tokens",day.tokens))
+                    .foregroundStyle(ink.gradient).cornerRadius(5)
+            }.frame(height: 135)
+            Text(tr("Observed increases only · ","本机观测的新增用量 · ") + model.days.map { Double($0.tokens) }.reduce(0,+).formatted() + " tokens")
+                .foregroundStyle(.secondary).font(.caption)
         }
-        .chartForegroundStyleScale([context: Color.accentColor, limit: Color.secondary])
-        .chartLegend(trend == .context ? .visible : .hidden)
+    }
+
+    private func usageChart(_ samples: [UsagePoint]) -> some View {
+        Chart(samples) { sample in
+            let n = trend == .context ? sample.used : sample.total
+            AreaMark(x: .value("Time", sample.date), y: .value("Tokens",n))
+                .foregroundStyle(LinearGradient(colors:[ink.opacity(0.22),ink.opacity(0.01)],startPoint:.top,endPoint:.bottom))
+            LineMark(x: .value("Time", sample.date), y: .value("Tokens",n))
+                .foregroundStyle(ink).lineStyle(StrokeStyle(lineWidth: 2.4,lineJoin:.round))
+        }
         .chartYAxis {
-            AxisMarks(position: .leading) { value in
-                AxisGridLine()
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash:[3,4]))
                 AxisValueLabel {
                     if let count = value.as(Double.self) {
                         Text(count.formatted(.number.notation(.compactName).locale(Locale(identifier: model.english ? "en" : "zh-Hans"))))
@@ -577,8 +537,8 @@ struct DashboardView: View {
                 }
             }
         }
-        .frame(height: 150)
-        .accessibilityLabel(tr("Usage Trend", "用量趋势"))
+        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) { _ in AxisValueLabel() } }
+        .frame(height: 148)
     }
 
     private func linksCard(_ row: DashboardRow) -> some View {
@@ -594,6 +554,7 @@ struct DashboardView: View {
                 Button {
                     showingHistory = false
                     if !visibleRows.contains(where: { $0.id == target.id }) {
+                        platform = ""
                         filter = target.ignored ? .ignored : .all
                         query = ""
                     }
@@ -636,14 +597,7 @@ struct DashboardView: View {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45))
-                .allowsHitTesting(false)
-        }
     }
 
     private func emptyState(_ title: String, icon: String) -> some View {
@@ -660,7 +614,7 @@ struct DashboardView: View {
     private var visibleRows: [DashboardRow] {
         let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
         return model.rows.filter { row in
-            filter.includes(row) && terms.allSatisfy { term in
+            (platform.isEmpty || platform == row.provider) && filter.includes(row) && terms.allSatisfy { term in
                 [row.title, row.project, row.provider, row.model, row.status, statusTitle(row)].contains {
                     $0.localizedStandardContains(term)
                 }
@@ -696,7 +650,7 @@ struct DashboardView: View {
     }
 
     private var selectedRow: DashboardRow? {
-        model.rows.first { $0.id == selection }
+        visibleRows.first { $0.id == selection }
     }
 
     private var listSelection: Binding<DashboardRow.ID?> {
@@ -776,7 +730,7 @@ struct DashboardView: View {
     }
 
     private enum Trend {
-        case context, total
+        case context, total, daily
     }
 
     private enum SessionFilter: String, CaseIterable, Identifiable {

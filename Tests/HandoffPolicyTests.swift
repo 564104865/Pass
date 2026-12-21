@@ -16,6 +16,21 @@ final class HandoffPolicyTests: XCTestCase {
         XCTAssertTrue(HandoffRequest.resume.approved { true })
     }
 
+    func testReceiptBeforeRescanSurvivesProviderToggle() {
+        var list = SessionList()
+        list.markStarted("codex:a")
+        let source = ThreadState(filePath: "source")
+        source.threadId = "a"
+        let fresh = source.detachedCopy()
+        XCTAssertEqual(list.update([source]).first?.handoffDone, true)
+        XCTAssertTrue(list.update([]).isEmpty)
+        XCTAssertEqual(list.update([fresh]).first?.handoffDone, true)
+        let other = ThreadState(filePath: "other")
+        other.threadId = "a"
+        other.provider = .claude
+        XCTAssertEqual(list.update([other]).first?.handoffDone, false)
+    }
+
     func testRefreshKeepsOnlyOneWorkerAndPreservesCompletion() {
         var list = SessionList()
         let old = ThreadState(filePath: "path")

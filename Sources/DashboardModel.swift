@@ -8,6 +8,7 @@ struct DashboardRow: Identifiable, Equatable {
     let favorite, pinned, ignored, busy, completed, needsAttention: Bool
     let samples: [UsagePoint]
     let history, links: [String]
+    var stepCount: Int? = nil
 }
 
 enum DashboardAction {
@@ -15,6 +16,12 @@ enum DashboardAction {
 }
 
 final class DashboardModel: ObservableObject {
+    @Published var days: [(day: Date, tokens: Int)] = []
+    @Published var missingSources = Set<String>()
+    @Published var disabled = Set<String>()
+    @Published var focusID: String?
+    @Published var findRequested = false
+    @Published var historyRequested = false
     @Published var rows: [DashboardRow] = []
     @Published var english = UserDefaults.standard.bool(forKey: "dashboardEnglish")
     @Published var history: [String] = []
@@ -74,7 +81,7 @@ final class DashboardModel: ObservableObject {
                 needsAttention: phase == .failed || phase == .uncertain ||
                     (!ignored && !done && phase == nil && !t.triggering && TriggerRules.matches(t)),
                 samples: insights.samples(for: key), history: entries.filter { $0.contains(identifier) },
-                links: relations[key] ?? [])
+                links: relations[key] ?? [], stepCount: t.stepCount)
         }
         if rows != newRows { rows = newRows }
     }

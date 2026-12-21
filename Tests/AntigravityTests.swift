@@ -36,6 +36,12 @@ final class AntigravityTests: XCTestCase {
         XCTAssertEqual(session.lastEvent, "task_started")
         XCTAssertGreaterThan(session.lastActivity.timeIntervalSince1970, 0)
         XCTAssertEqual(session.window, 0)
+        XCTAssertNil(session.stepCount)
+        monitor.setDisabled(["antigravity"])
+        XCTAssertTrue(monitor.reloadSync().isEmpty)
+        XCTAssertEqual(sqlite3_exec(db, "ALTER TABLE conversation_summaries ADD COLUMN step_count INTEGER DEFAULT 17", nil, nil, nil), SQLITE_OK)
+        monitor.setDisabled([])
+        XCTAssertEqual(monitor.reloadSync().first?.stepCount, 17)
         session.totalTokens = Int.max
         XCTAssertFalse(TriggerRules.matches(session))
         let message = AntigravityProvider.handoff(session, share: true)
