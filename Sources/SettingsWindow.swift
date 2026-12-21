@@ -3,10 +3,16 @@ import ServiceManagement
 import SwiftUI
 
 extension AppDelegate {
+    func syncRingSetting(_ source: String) {
+        guard let window = settingsWindow as? PassSettingsWindow else { return }
+        window.updateRing(source, choices: ringChoices())
+    }
+
     @objc func openSettings() {
         if let settingsWindow, settingsWindow.isVisible {
             settingsWindow.makeKeyAndOrderFront(nil)
         } else {
+            let statusSourceValues = ringChoices()
             let window = PassSettingsWindow(
                 english: dashboard.model.english, statusSources: statusSourceValues,
                 draft: SettingsDraft(defaults: .standard, login: SMAppService.mainApp.status == .enabled,
@@ -145,7 +151,7 @@ private struct SettingsDraft {
         self.login = login
     }
 
-    init(defaults: UserDefaults, login: Bool, statusSources: [String]) {
+    init(defaults: UserDefaults, login: Bool, statusSources: [RingChoice]) {
         self.init(login: login)
         trigger = SettingsTrigger(rawValue: defaults.string(forKey: Prefs.triggerMode) ?? "totalTokens") ?? .remainingPct
         thresholds = [
@@ -156,7 +162,7 @@ private struct SettingsDraft {
         let display = defaults.integer(forKey: Prefs.displayMode)
         displayMode = (0...2).contains(display) ? display : 1
         let source = defaults.string(forKey: Prefs.statusSource) ?? "auto"
-        statusSource = statusSources.contains(source) ? source : "auto"
+        statusSource = statusSources.contains(where: { $0.id == source }) ? source : "auto"
         resume = defaults.string(forKey: Prefs.handoffStrategy) == "resume"
         useQueue = defaults.string(forKey: Prefs.codexHandoffVia) == "queue"
         template = defaults.string(forKey: Prefs.messageTemplate) ?? Prefs.defaultTemplate
@@ -201,7 +207,10 @@ private final class SettingsModel: ObservableObject {
     @Published var page = SettingsPage.general
     @Published var draft: SettingsDraft
 
-    init(draft: SettingsDraft) {
+    @Published var choices: [RingChoice]
+
+    init(draft: SettingsDraft, choices: [RingChoice]) {
+        self.choices = choices
         self.draft = draft
     }
 }
@@ -211,11 +220,11 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
     private let english: Bool
     private let didClose: () -> Void
 
-    init(english: Bool, statusSources: [String], draft: SettingsDraft,
+    init(english: Bool, statusSources: [RingChoice], draft: SettingsDraft,
          save: @escaping (SettingsDraft, SettingsThreshold) -> Void, didClose: @escaping () -> Void) {
         self.english = english
         self.didClose = didClose
-        model = SettingsModel(draft: draft)
+        model = SettingsModel(draft: draft, choices: statusSources)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 650, height: 495),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         title = english ? "Pass Settings" : "Pass 设置"
@@ -235,7 +244,7 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
         toolbar.selectedItemIdentifier = SettingsPage.general.identifier
 
         contentView = NSHostingView(rootView: SettingsForm(
-            model: model, english: english, statusSources: statusSources,
+            model: model, english: english,
             selectPage: { [weak self] in self?.selectPage($0) },
             commitEditing: { [weak self] in _ = self?.makeFirstResponder(nil) },
             save: { [weak self] draft, threshold in
@@ -245,6 +254,11 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
             cancel: { [weak self] in self?.close() }
         ))
         setContentSize(NSSize(width: 650, height: 495))
+    }
+
+    func updateRing(_ source: String, choices: [RingChoice]) {
+        model.choices = choices
+        model.draft.statusSource = source
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -289,7 +303,7 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
 private struct SettingsForm: View {
     @ObservedObject var model: SettingsModel
     let english: Bool
-    let statusSources: [String]
+    private var statusSources: [RingChoice] { model.choices }
     let selectPage: (SettingsPage) -> Void
     let commitEditing: () -> Void
     let save: (SettingsDraft, SettingsThreshold) -> Void
@@ -349,10 +363,11 @@ private struct SettingsForm: View {
                 }
                 .passPointer()
                 Picker(t("进度环来源", "Progress ring source"), selection: $model.draft.statusSource) {
-                    ForEach(statusSources, id: \.self) { source in
-                        Text(ProviderKind(rawValue: source)?.displayName
-                             ?? t("自动（已用比例最高）", "Automatic (highest usage %)"))
-                            .tag(source)
+                    ForEach(statusSources.filter { !$0.isSession }) { Text($0.title).tag($0.id) }
+                    if statusSources.contains(where: { $0.isSession }) {
+                        Section(t("固定会话", "Pin a session")) {
+                            ForEach(statusSources.filter(\.isSession)) { Text($0.title).tag($0.id) }
+                        }
                     }
                 }
                 .passPointer()

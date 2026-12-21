@@ -3,7 +3,7 @@ import AppKit
 import ServiceManagement
 import UserNotifications
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     var monitor: RolloutMonitor { RolloutMonitor.shared }
     private var threads: [ThreadState] = []
@@ -95,8 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.title = ""
             button.toolTip = nil
             button.setAccessibilityLabel("Pass")
+            button.target = self
+            button.action = #selector(statusClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        buildMenu()
         refreshUI()
         monitor.reload()
 
@@ -149,8 +151,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.reload()
     }
 
+    @objc private func statusClicked() {
+        let event = NSApp.currentEvent
+        let options = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if overview.isShown {
+            overview.performClose(nil)
+            if !options { return }
+        }
+        if options { showOptions() } else { showOverview() }
+    }
+
     @objc private func showOverview() {
         guard let button = statusItem.button, NSApp.modalWindow == nil else { return }
+        reloadDashboard(force: true)
         overview.behavior = .transient
         overview.contentViewController = NSHostingController(rootView: QuickOverview(model: dashboard.model) { [weak self] id in
             guard let self else { return }
@@ -159,7 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self.dashboard.model.focusID = id }
         })
         overview.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        reloadDashboard()
+        monitor.reload()
     }
 
     @objc private func toggleShortcut() {
@@ -175,8 +188,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func reloadDashboard() {
-        guard dashboard.visible || overview.isShown else { return }
+    private func reloadDashboard(force: Bool = false) {
+        guard force || dashboard.visible || overview.isShown else { return }
         let live = threads.filter { !$0.threadId.isEmpty && $0.provider != .zcode && !isArchived($0) }
         let sources: [(ProviderKind, URL?)] = [(.codex, monitor.sessionsDir), (.claude, monitor.claudeProjectsDir),
             (.workbuddy, monitor.workbuddyProjectsDir), (.antigravity, monitor.antigravityDB)]
@@ -193,6 +206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let model = dashboard.model
         defer { scheduleDashboardRefresh() }
         switch action {
+        case .moreOptions: showOptions()
+        case .chooseSource: showOptions(sourceOnly: true)
         case .language:
             model.english.toggle()
             model.notice = ""
@@ -209,6 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             switch action {
+            case .toggleStatusSession:
+                guard t.provider.supportsAutoHandoff else { return }
+                let choice = StatusSelection.source(for: key)
+                setRingSource(ringSource == choice ? "auto" : choice)
             case .favorite: insights.toggleFavorite(key)
             case .pin: insights.togglePin(key)
             case .ignore:
@@ -233,38 +252,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Menu
 
-    private func buildMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
+    private func showOptions(sourceOnly: Bool = false) {
+        guard let button = statusItem.button else { return }
+        overview.performClose(nil)
+        let menu = sourceOnly ? ringMenu() : NSMenu()
         menu.autoenablesItems = false
-        statusItem.menu = menu
+        if !sourceOnly { populateOptions(menu) }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 3 : button.bounds.minY - 3), in: button)
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    private func populateOptions(_ menu: NSMenu) {
         monitor.reload()
         menu.removeAllItems()
-        let center = NSMenuItem(title: dashboard.model.text("会话管理中心…", "Session Center…"),
-                                action: #selector(openDashboard), keyEquivalent: "")
-        center.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: nil)
-        center.target = self
-        menu.addItem(center)
-        let quick = NSMenuItem(title: dashboard.model.text("快速概览…", "Quick Overview…"), action: #selector(showOverview), keyEquivalent: "")
-        quick.image = NSImage(systemSymbolName: "chart.bar", accessibilityDescription: nil)
-        quick.target = self
-        menu.addItem(quick)
-        let shortcut = NSMenuItem(title: dashboard.model.text("全局快捷键  ⌃⌥⌘P", "Global shortcut  ⌃⌥⌘P"),
-                                  action: #selector(toggleShortcut), keyEquivalent: "")
-        shortcut.target = self
-        shortcut.state = dashboard.shortcut.enabled ? .on : .off
-        menu.addItem(shortcut)
-        menu.addItem(.separator())
+        let text = dashboard.model.text
+        @discardableResult
+        func item(_ title: String, _ symbol: String, _ action: Selector? = nil,
+                  key: String = "", in parent: NSMenu) -> NSMenuItem {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            entry.target = self
+            parent.addItem(entry)
+            return entry
+        }
+        item(text("会话中心", "Session Center"), "rectangle.split.2x1", #selector(openDashboard), in: menu)
+        item(text("进度环来源", "Progress Ring"), "circle.dotted", in: menu).submenu = ringMenu()
+        let sessions = NSMenu()
+        sessions.autoenablesItems = false
         let live = threads.filter { ($0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && !isArchived($0) }
         let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
-        addInfo("活跃会话（\(live.count)）", to: menu, color: .secondaryLabelColor, weight: .medium, size: 12)
-
-        if live.isEmpty {
-            addInfo("暂无可用会话", to: menu, color: .secondaryLabelColor, size: 12)
-        } else {
+        if !live.isEmpty {
             // Level 1: one entry per tool; level 2: its sessions; level 3: session details / actions.
             for provider in [ProviderKind.codex, .claude, .workbuddy, .antigravity, .zcode] {
                 let list = live.filter { $0.provider == provider }
@@ -300,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 toolItem.submenu = toolSub
-                menu.addItem(toolItem)
+                sessions.addItem(toolItem)
             }
         }
 
@@ -320,13 +336,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 archSub.addItem(item)
             }
             archItem.submenu = archSub
-            menu.addItem(archItem)
+            sessions.addItem(archItem)
         }
 
-        let rules = NSMenuItem(title: "分平台触发规则…", action: #selector(editRules), keyEquivalent: "")
-        rules.target = self
-        menu.addItem(rules)
-        let history = NSMenuItem(title: "交接历史（\(coordinator.history.count)）", action: nil, keyEquivalent: "")
+        if !sessions.items.isEmpty {
+            item(text("浏览会话", "Browse Sessions"), "folder", in: menu).submenu = sessions
+        }
+        let paused = UserDefaults.standard.bool(forKey: Prefs.paused)
+        item(paused ? text("恢复自动交接", "Resume Auto Handoff") : text("暂停自动交接", "Pause Auto Handoff"),
+             paused ? "play" : "pause", #selector(togglePause), in: menu)
+        let tools = NSMenu()
+        tools.autoenablesItems = false
+        item(text("交接与工具", "Handoff & Tools"), "slider.horizontal.3", in: menu).submenu = tools
+        item(text("分平台触发规则…", "Platform Rules…"), "switch.2", #selector(editRules), in: tools)
+        let history = item(text("交接历史", "Handoff History"), "clock.arrow.circlepath", in: tools)
         let list = NSMenu()
         for entry in coordinator.history {
             list.addItem(NSMenuItem(title: entry, action: nil, keyEquivalent: ""))
@@ -335,87 +358,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clearHistory.target = self
         list.addItem(clearHistory)
         history.submenu = list
-        menu.addItem(history)
         for key in deliveries.keys.sorted() {
             let clear = NSMenuItem(title: "\(deliveries[key]?.phase.label ?? "待确认") · \(key.prefix(16))… · 解除防重复发送", action: #selector(clearDelivery(_:)), keyEquivalent: "")
             clear.target = self
             clear.representedObject = key
-            menu.addItem(clear)
+            tools.addItem(clear)
         }
         if fallbackMessage != nil {
             let copy = NSMenuItem(title: "复制上次未发送的交接指令", action: #selector(copyFallback), keyEquivalent: "")
             copy.target = self
-            menu.addItem(copy)
+            tools.addItem(copy)
         }
         if !lastHandoffNote.isEmpty {
-            menu.addItem(.separator())
-            addInfo("最近交接：\(lastHandoffNote)", to: menu, color: .secondaryLabelColor, size: 12)
+            addInfo(lastHandoffNote, to: tools, color: .secondaryLabelColor, size: 12)
         }
-
+        let shortcut = item(text("全局快捷键  ⌃⌥⌘P", "Global Shortcut  ⌃⌥⌘P"),
+                            "keyboard", #selector(toggleShortcut), in: tools)
+        shortcut.state = dashboard.shortcut.enabled ? .on : .off
+        item(text("重新扫描", "Rescan"), "arrow.clockwise", #selector(rescan), in: tools)
+        item(text("打开日志", "Open Log"), "doc.text", #selector(openLog), in: tools)
         menu.addItem(.separator())
-
-        let paused = UserDefaults.standard.bool(forKey: Prefs.paused)
-        let pauseItem = NSMenuItem(title: paused ? "恢复自动交接" : "暂停自动交接", action: #selector(togglePause), keyEquivalent: "")
-        pauseItem.target = self
-        pauseItem.state = paused ? .on : .off
-        menu.addItem(pauseItem)
-
-        let displayItem = NSMenuItem(title: "菜单摘要样式", action: nil, keyEquivalent: "")
-        let displayMenu = NSMenu()
-        let modes = [
-            "只显示剩余百分比（余46%）",
-            "剩余 / 窗口（余92k/200k）",
-            "模型 + 剩余（DS 余92k）",
-        ]
-        let curMode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
-        for (i, name) in modes.enumerated() {
-            let it = NSMenuItem(title: name, action: #selector(selectDisplayMode(_:)), keyEquivalent: "")
-            it.target = self
-            it.tag = i
-            it.state = (i == curMode) ? .on : .off
-            displayMenu.addItem(it)
-        }
-        displayItem.submenu = displayMenu
-        menu.addItem(displayItem)
-
-        let sourceItem = NSMenuItem(title: "进度环来源", action: nil, keyEquivalent: "")
-        let sourceMenu = NSMenu()
-        let sources: [(String, String)] = [
-            ("auto", "自动（已用比例最高）"),
-            ("codex", "Codex"),
-            ("claude", "Claude Code"),
-            ("workbuddy", "WorkBuddy"),
-        ]
-        let curSource = UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
-        for (i, pair) in sources.enumerated() {
-            let it = NSMenuItem(title: pair.1, action: #selector(selectStatusSource(_:)), keyEquivalent: "")
-            it.target = self
-            it.tag = i
-            if pair.0 != "auto" { it.image = menuIcon(pair.1) }
-            it.state = (pair.0 == curSource) ? .on : .off
-            sourceMenu.addItem(it)
-        }
-        sourceItem.submenu = sourceMenu
-        menu.addItem(sourceItem)
-
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-
-        let logItem = NSMenuItem(title: "打开日志", action: #selector(openLog), keyEquivalent: "")
-        logItem.target = self
-        menu.addItem(logItem)
-
-        let rescanItem = NSMenuItem(title: "重新扫描", action: #selector(rescan), keyEquivalent: "")
-        rescanItem.target = self
-        menu.addItem(rescanItem)
-
-        menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "退出 Pass", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        item(text("设置…", "Settings…"), "gearshape", #selector(openSettings), key: ",", in: menu)
+        item(text("退出 Pass", "Quit Pass"), "power", #selector(quit), key: "q", in: menu)
     }
 
     /// Non-actionable info row drawn as a normal enabled item so the text keeps full contrast
@@ -538,9 +502,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refreshUI() {
         scheduleDashboardRefresh()
         guard let button = statusItem?.button else { return }
+        let source = ringSource
         let selected = StatusSelection.session(
             threads.filter { !isArchived($0) },
-            source: UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
+            source: source
         )
         let paused = UserDefaults.standard.bool(forKey: Prefs.paused)
         let provider = selected?.provider.displayName
@@ -548,8 +513,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = selected?.window ?? 0
         button.image = StatusRing.image(provider: provider, used: used, window: window, paused: paused)
         let model = dashboard.model
+        let selectedID = selected.map(sessionKey)
+        let pinned = source.hasPrefix("session:")
+        let fixedID = pinned ? selectedID : nil
+        if model.ringSessionID != selectedID { model.ringSessionID = selectedID }
+        if model.statusSessionID != fixedID { model.statusSessionID = fixedID }
+        if model.ringPinned != pinned { model.ringPinned = pinned }
         var value = provider ?? model.text("暂无会话", "No sessions")
-        if window > 0 {
+        if window > 0 && used >= 0 {
             value += model.text("，已用 ", ", used ") + (Double(used) / Double(window)).formatted(.percent)
         } else if provider != nil {
             value += model.text("，用量未知", ", usage unavailable")
@@ -1165,17 +1136,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("paused=\(!cur)")
     }
 
-    @objc private func selectDisplayMode(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag, forKey: Prefs.displayMode)
+    private var ringSource: String {
+        UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
+    }
+
+    func ringChoices() -> [RingChoice] {
+        let text = dashboard.model.text
+        var choices = [RingChoice(id: "auto", title: text("自动（已用比例最高）", "Automatic (highest usage %)"))]
+        let providers: [ProviderKind] = [.codex, .claude, .workbuddy]
+        choices += providers.map { RingChoice(id: $0.rawValue, title: $0.displayName) }
+        var seen = Set<String>()
+        var labels = Set<String>()
+        for t in threads where providers.contains(t.provider) && !t.threadId.isEmpty && !isArchived(t) {
+            let id = StatusSelection.source(for: t)
+            guard seen.insert(id).inserted else { continue }
+            let project = shortProjectName(projectPath(t))
+            var name = [t.provider.displayName, String(project.prefix(14)), String(displayName(for: t).prefix(26))]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            if !labels.insert(name).inserted { name += " · " + id.suffix(5) }
+            choices.append(RingChoice(id: id, title: name))
+        }
+        if ringSource.hasPrefix("session:"), !seen.contains(ringSource) {
+            choices.append(RingChoice(id: ringSource, title: text("固定会话暂不可用", "Pinned session unavailable")))
+        }
+        return choices
+    }
+
+    private func ringMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var hasSessions = false
+        let source = ringSource
+        for choice in ringChoices() {
+            if choice.isSession && !hasSessions {
+                addInfo(dashboard.model.text("固定会话", "Pin a session"), to: menu, color: .secondaryLabelColor, size: 12)
+                hasSessions = true
+            }
+            let entry = NSMenuItem(title: choice.title, action: #selector(selectStatusSource(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = choice.id
+            entry.state = source == choice.id ? .on : .off
+            if !choice.isSession && choice.id != "auto" { entry.image = menuIcon(choice.title) }
+            menu.addItem(entry)
+        }
+        return menu
+    }
+
+    private func setRingSource(_ source: String) {
+        UserDefaults.standard.set(source, forKey: Prefs.statusSource)
+        syncRingSetting(source)
         refreshUI()
     }
 
-    let statusSourceValues = ["auto", "codex", "claude", "workbuddy"]
-
     @objc private func selectStatusSource(_ sender: NSMenuItem) {
-        let idx = max(0, min(statusSourceValues.count - 1, sender.tag))
-        UserDefaults.standard.set(statusSourceValues[idx], forKey: Prefs.statusSource)
-        refreshUI()
+        guard let source = sender.representedObject as? String else { return }
+        setRingSource(source)
     }
 
     @objc private func openLog() {

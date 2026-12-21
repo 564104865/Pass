@@ -24,11 +24,15 @@ struct DashboardRow: Identifiable, Equatable {
 }
 
 enum DashboardAction: Equatable {
+    case toggleStatusSession, moreOptions, chooseSource
     case reviewDelivery(UUID)
     case favorite, pin, ignore, immediate, resume, settings, refresh, update, language, shortcut, clearHistory
 }
 
 final class DashboardModel: ObservableObject {
+    @Published var statusSessionID: String?
+    @Published var ringSessionID: String?
+    @Published var ringPinned = false
     @Published var days: [(day: Date, tokens: Int)] = []
     @Published var missingSources = Set<String>()
     @Published var disabled = Set<String>()

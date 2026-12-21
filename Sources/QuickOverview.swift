@@ -4,177 +4,135 @@ struct QuickOverview: View {
     @ObservedObject var model: DashboardModel
     let open: (String?) -> Void
     @FocusState private var focus: Focus?
-    @State private var enteredActions = false
 
     private enum Focus: Hashable {
-        case header
+        case source
         case session(String)
         case center
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            focusAnchor
-            Divider().padding(.horizontal, 8)
+    private var current: DashboardRow? {
+        model.rows.first { $0.id == model.ringSessionID }
+    }
 
-            if model.rows.isEmpty {
-                Label(model.text("暂无会话", "No sessions"), systemImage: "bubble.left")
-                    .font(.callout)
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .frame(maxWidth: .infinity, minHeight: 76)
+    var body: some View {
+        let recent = model.rows.lazy.filter { $0.id != model.ringSessionID }.prefix(3)
+        VStack(alignment: .leading, spacing: 16) {
+            header
+            if let row = current {
+                Button { open(row.id) } label: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            icon(row, size: 34)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.displayTitle).font(.headline).lineLimit(1)
+                                metadata(row)
+                            }
+                            Spacer(minLength: 0)
+                            usage(row).font(.system(size: 21, weight: .semibold, design: .rounded))
+                        }
+                        if let ratio = fraction(row) {
+                            ContextMeter(fraction: ratio).padding(.vertical, 2)
+                            HStack {
+                                Text(model.text("已用 ", "Used ") + row.used.formatted())
+                                Spacer()
+                                Text(model.text("剩余 ", "Free ") + max(0, row.window - row.used).formatted())
+                            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }.padding(.horizontal, 8).padding(.vertical, 5)
+                }.focused($focus, equals: .session(row.id))
             } else {
-                VStack(spacing: 2) {
-                    ForEach(model.rows.prefix(6)) { row in
-                        Button { open(row.id) } label: { session(row) }
-                            .focused($focus, equals: .session(row.id))
+                Text(model.ringPinned ? model.text("固定会话暂不可用", "Pinned session unavailable")
+                     : model.text("暂无可用的上下文数据", "No context data available"))
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 52)
+            }
+            if !recent.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.text("最近会话", "Recent Sessions"))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.bottom, 3)
+                    ForEach(Array(recent)) { row in
+                        Button { open(row.id) } label: {
+                            HStack(spacing: 10) {
+                                icon(row, size: 23)
+                                Text(row.displayTitle).font(.callout).lineLimit(1)
+                                Spacer(minLength: 4)
+                                usage(row).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            }.padding(.horizontal, 8).frame(height: 34)
+                        }
+                        .focused($focus, equals: .session(row.id))
+                        .contextMenu {
+                            if row.provider != "Antigravity" {
+                                Button(model.text("固定到菜单栏", "Pin to Menu Bar")) {
+                                    model.send(.toggleStatusSession, row.id)
+                                }
+                            }
+                        }
                     }
                 }
             }
-
-            Divider().padding(.horizontal, 8)
-
-            Button { open(nil) } label: {
-                HStack(spacing: 8) {
-                    Text(model.text("打开会话中心", "Open Session Center"))
-                    Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .accessibilityHidden(true)
-                }
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .frame(minHeight: 32)
-            }
-            .focused($focus, equals: .center)
+            HStack {
+                Button { open(nil) } label: {
+                    Label(model.text("会话中心", "Session Center"), systemImage: "rectangle.split.2x1")
+                        .padding(.horizontal, 8).frame(height: 30)
+                }.focused($focus, equals: .center)
+                Spacer()
+                Button { model.send(.moreOptions) } label: {
+                    Image(systemName: "ellipsis").frame(width: 34, height: 30)
+                }.accessibilityLabel(model.text("更多", "More"))
+            }.font(.callout.weight(.medium))
         }
-        .defaultFocus($focus, enteredActions ? nil : .header)
-        .onChange(of: focus) { newFocus in
-            if let newFocus, newFocus != .header { enteredActions = true }
-        }
+        .defaultFocus($focus, .source)
         .buttonStyle(OverviewButtonStyle())
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(width: 376)
+        .quietFocus()
+        .padding(14)
+        .frame(width: 360)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.93))
         .environment(\.locale, Locale(identifier: model.english ? "en" : "zh-Hans"))
     }
 
-    @ViewBuilder
-    private var focusAnchor: some View {
-        // Start at the heading, then keep the key loop on the actions.
-        if #available(macOS 14, *) {
-            header
-                .focusable(!enteredActions)
-                .focused($focus, equals: .header)
-                .focusEffectDisabled()
-        } else {
-            header
-                .focusable(!enteredActions)
-                .focused($focus, equals: .header)
-        }
-    }
-
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 28, height: 28)
-                .accessibilityHidden(true)
-            Text("Pass")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 12)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(model.text("今日新增", "Added Today"))
-                    .font(.caption)
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                if let today = model.days.last, Calendar.current.isDateInToday(today.day) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(today.tokens, format: .number)
-                            .font(.callout.weight(.semibold).monospacedDigit())
-                        Text("tokens")
-                            .font(.caption)
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    }
-                } else {
-                    Text("—")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(model.text("暂无数据", "Unavailable"))
-                }
+        HStack(spacing: 8) {
+            Button { model.send(.chooseSource) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: model.ringPinned ? "pin.fill" : "circle.dotted")
+                    Text(model.ringPinned ? model.text("已固定", "Pinned") : model.text("进度环来源", "Progress Ring"))
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }.frame(height: 26).padding(.horizontal, 8)
+            }.focused($focus, equals: .source)
+            Spacer(minLength: 0)
+            if let day = model.days.last, Calendar.current.isDateInToday(day.day) {
+                Text(model.text("今日 ", "Today ") + day.tokens.formatted() + " tokens")
+                    .lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.secondary)
+                    .padding(.trailing, 8)
             }
-            .accessibilityElement(children: .combine)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
+        }.font(.caption.weight(.medium))
     }
 
-    private func session(_ row: DashboardRow) -> some View {
-        HStack(spacing: 11) {
-            Image(nsImage: ProviderIcon.image(for: row.provider))
-                .resizable()
-                .scaledToFit()
-                .frame(width: 28, height: 28)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.displayTitle)
-                    .font(.callout.weight(.semibold))
-                    .truncationMode(.tail)
-                HStack(spacing: 4) {
-                    Text(row.provider).fixedSize()
-                    if !row.project.isEmpty {
-                        Text("·")
-                        Text(URL(fileURLWithPath: row.project).lastPathComponent).truncationMode(.middle)
-                    }
-                    if row.activity != .distantPast {
-                        Text("·")
-                        Text(row.activity, format: .relative(presentation: .numeric, unitsStyle: .narrow))
-                            .fixedSize()
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            usage(row)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .frame(minHeight: 50)
+    private func icon(_ row: DashboardRow, size: CGFloat) -> some View {
+        Image(nsImage: ProviderIcon.image(for: row.provider))
+            .resizable().scaledToFit().frame(width: size, height: size)
+            .accessibilityLabel(row.provider)
     }
 
-    private func usage(_ row: DashboardRow) -> some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            if row.provider != "Antigravity", row.window > 0, row.used >= 0 {
-                let ratio = Double(row.used) / Double(row.window)
-                let tint: Color = ratio >= 0.95 ? .red : ratio >= 0.8 ? .orange : .accentColor
+    private func metadata(_ row: DashboardRow) -> some View {
+        let project = row.project.isEmpty ? "" : URL(fileURLWithPath: row.project).lastPathComponent
+        return Text([row.provider, project].filter { !$0.isEmpty }.joined(separator: " · "))
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+    }
 
-                Text(ratio, format: .percent.precision(.fractionLength(0)))
-                    .foregroundStyle(.primary)
+    private func fraction(_ row: DashboardRow) -> Double? {
+        guard row.provider != "Antigravity", row.window > 0, row.used >= 0 else { return nil }
+        return Double(row.used) / Double(row.window)
+    }
 
-                Capsule()
-                    .fill(Color.primary.opacity(0.16))
-                    .overlay(alignment: .leading) {
-                        Capsule()
-                            .fill(tint)
-                            .frame(width: 54 * min(ratio, 1))
-                    }
-                    .frame(width: 54, height: 4)
-                    .accessibilityHidden(true)
-            } else {
-                Text("—")
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(model.text("用量未知", "Usage unavailable"))
-            }
+    @ViewBuilder private func usage(_ row: DashboardRow) -> some View {
+        if let ratio = fraction(row) {
+            Text(ratio, format: .percent.precision(.fractionLength(0))).fixedSize()
+        } else {
+            Text("—").accessibilityLabel(model.text("用量未知", "Usage unavailable"))
         }
-        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-        .frame(minWidth: 54, alignment: .trailing)
     }
 }
 
@@ -187,18 +145,27 @@ private struct OverviewButtonStyle: ButtonStyle {
 
 private struct OverviewButtonHighlight: ViewModifier {
     let pressed: Bool
+    @Environment(\.isFocused) private var focused
     @State private var hovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
             .background(
-                Color.primary.opacity(pressed ? 0.13 : hovered ? 0.075 : 0),
+                Color.primary.opacity(pressed ? 0.13 : hovered || focused ? 0.075 : 0),
                 in: RoundedRectangle(cornerRadius: 8)
             )
             .contentShape(Rectangle())
             .passPointer()
             .onHover { hovered = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+
+private extension View {
+    @ViewBuilder func quietFocus() -> some View {
+        if #available(macOS 14, *) { focusEffectDisabled() }
+        else { self }
     }
 }
