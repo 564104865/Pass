@@ -55,7 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.setDisabled(disabled)
         scheduleDashboardRefresh()
     }
-    private var hasScanned = false
     private var archivedKeys: Set<String> = []
 
     private let logURL = Privacy.logURL
@@ -82,7 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.threads = self.sessions.update(snap).filter { !self.disabled.contains($0.provider.rawValue) }
             self.daily.observe(snap.filter { !self.disabled.contains($0.provider.rawValue) && !self.isArchived($0) })
             self.insights.observe(self.threads.filter { $0.provider.supportsAutoHandoff && !self.isArchived($0) })
-            self.hasScanned = true
             self.refreshUI()
         }
         applyProviderSettings()
@@ -90,11 +88,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rescan),
             name: NSWorkspace.didWakeNotification, object: nil)
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.imagePosition = .imageLeading
-            button.title = "◐ …"
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
+            button.title = ""
+            button.toolTip = nil
+            button.setAccessibilityLabel("Pass")
         }
         buildMenu()
         refreshUI()
@@ -287,8 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let pn = (parent as NSString).lastPathComponent
                         if !pn.isEmpty { label = pn + "/" + label }
                     }
-                    let header = addInfo("\(label)（\(g.items.count)）", to: toolSub, color: .secondaryLabelColor, weight: .semibold, size: 12)
-                    header.toolTip = g.path
+                    addInfo("\(label)（\(g.items.count)）", to: toolSub, color: .secondaryLabelColor, weight: .semibold, size: 12)
                     for cur in g.items {
                         let it = sessionMenuItem(for: cur)
                         it.indentationLevel = 1
@@ -356,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pauseItem.state = paused ? .on : .off
         menu.addItem(pauseItem)
 
-        let displayItem = NSMenuItem(title: "显示样式", action: nil, keyEquivalent: "")
+        let displayItem = NSMenuItem(title: "菜单摘要样式", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu()
         let modes = [
             "只显示剩余百分比（余46%）",
@@ -374,10 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         displayItem.submenu = displayMenu
         menu.addItem(displayItem)
 
-        let sourceItem = NSMenuItem(title: "状态栏来源", action: nil, keyEquivalent: "")
+        let sourceItem = NSMenuItem(title: "进度环来源", action: nil, keyEquivalent: "")
         let sourceMenu = NSMenu()
         let sources: [(String, String)] = [
-            ("auto", "自动（剩余最少的一个）"),
+            ("auto", "自动（已用比例最高）"),
             ("codex", "Codex"),
             ("claude", "Claude Code"),
             ("workbuddy", "WorkBuddy"),
@@ -441,7 +440,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tf.frame = NSRect(x: leftPad, y: (h - textH) / 2, width: textW, height: textH)
         row.addSubview(tf)
         item.view = row
-        item.toolTip = title
         menu.addItem(item)
         return item
     }
@@ -535,50 +533,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refreshUI() {
         scheduleDashboardRefresh()
         guard let button = statusItem?.button else { return }
-        let live = threads.filter { $0.window > 0 && $0.provider != .zcode && !isArchived($0) }
-        guard !live.isEmpty else {
-            if threads.contains(where: { $0.provider == .antigravity && !isArchived($0) }) {
-                button.image = menuIcon("Antigravity")
-                button.title = " Pass"
-                button.toolTip = "Antigravity · 用量不可用"
-                return
-            }
-            button.image = nil
-            button.title = hasScanned ? "◐ 无会话" : "◐ …"
-            button.toolTip = "Pass · 未发现活跃会话"
-            return
+        let selected = StatusSelection.session(
+            threads.filter { !isArchived($0) },
+            source: UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
+        )
+        let paused = UserDefaults.standard.bool(forKey: Prefs.paused)
+        let provider = selected?.provider.displayName
+        let used = selected?.used ?? 0
+        let window = selected?.window ?? 0
+        button.image = StatusRing.image(provider: provider, used: used, window: window, paused: paused)
+        let model = dashboard.model
+        var value = provider ?? model.text("暂无会话", "No sessions")
+        if window > 0 {
+            value += model.text("，已用 ", ", used ") + (Double(used) / Double(window)).formatted(.percent)
+        } else if provider != nil {
+            value += model.text("，用量未知", ", usage unavailable")
         }
-        let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
-        var reps: [ThreadState] = []
-        for p in [ProviderKind.codex, .claude, .workbuddy] {
-            let list = live.filter { $0.provider == p }
-            guard !list.isEmpty else { continue }
-            let pending = list.filter { !$0.handoffDone && !$0.createdThread }
-            reps.append(pending.first ?? list.first!)
-        }
-        reps.sort { remainingRatio($0) < remainingRatio($1) }
-        // Status bar shows exactly one session: the user-picked default source, or the tightest one in auto mode.
-        let source = UserDefaults.standard.string(forKey: Prefs.statusSource) ?? "auto"
-        var chosen: ThreadState? = nil
-        if source != "auto", let picked = reps.first(where: { $0.provider.rawValue == source }) {
-            chosen = picked
-        } else {
-            chosen = reps.first
-        }
-        if let only = chosen {
-            let s = compactStatus(for: only, mode: mode)
-            button.image = menuIcon(only.provider.displayName)
-            button.title = " " + s
-        }
-        var tipLines: [String] = []
-        for t in live {
-            let title = monitor.title(for: t.threadId)
-            let remaining = max(0, t.window - t.used)
-            let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
-            tipLines.append("\(t.provider.displayName) · \(title.isEmpty ? String(t.threadId.prefix(8)) : title) — \(shortProjectName(projectPath(t)))")
-            tipLines.append(String(format: "  窗口 %@ · 剩余 %@（%.1f%%）", fmt(t.window), fmt(remaining), remPct))
-        }
-        button.toolTip = tipLines.joined(separator: "\n")
+        if paused { value += model.text("，自动交接已暂停", ", automatic handoff paused") }
+        button.setAccessibilityValue(value)
     }
 
     private func compactStatus(for t: ThreadState, mode: Int) -> String {
@@ -1176,6 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func togglePause() {
         let cur = UserDefaults.standard.bool(forKey: Prefs.paused)
         UserDefaults.standard.set(!cur, forKey: Prefs.paused)
+        refreshUI()
         log("paused=\(!cur)")
     }
 
@@ -1223,11 +1196,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func pctValue(_ t: ThreadState) -> Double {
         guard t.window > 0 else { return 0 }
         return Double(t.used) / Double(t.window)
-    }
-
-    private func remainingRatio(_ t: ThreadState) -> Double {
-        guard t.window > 0 else { return 1 }
-        return Double(max(0, t.window - t.used)) / Double(t.window)
     }
 
     private func fmt(_ n: Int) -> String {

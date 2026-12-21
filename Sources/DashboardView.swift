@@ -47,7 +47,7 @@ struct DashboardView: View {
             }
             .foregroundColor(ink)
             .tint(blue)
-            .buttonStyle(.plain)
+            .buttonStyle(PassButtonStyle())
         }
         .onChange(of: model.sidebarRequested) { _ in toggleSidebar() }
         .sheet(item: $inspected) { inspector($0) }
@@ -151,7 +151,7 @@ struct DashboardView: View {
                     Button(model.english ? "切换至中文" : "Switch to English") { model.send(.language) }
                     Button(tr("Check for Updates", "检查更新")) { model.send(.update) }
                 } label: { Image(systemName: "ellipsis") }
-                    .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
+                    .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().passPointer()
                     .help(tr("More", "更多"))
             }.font(.system(size: 14)).padding(.horizontal, 14).padding(.vertical, 18)
         }
@@ -235,9 +235,11 @@ struct DashboardView: View {
                     TextField(tr("Search sessions", "搜索会话"), text: $query)
                         .textFieldStyle(.plain).focused($searching).foregroundColor(ink)
                     if query.isEmpty {
-                        Button("⌘F") { searching = true }.font(.caption)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
+                        Button { searching = true } label: {
+                            Text("⌘F").font(.caption)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
+                        }
                     } else {
                         Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .accessibilityLabel(tr("Clear search", "清空搜索"))
@@ -257,7 +259,7 @@ struct DashboardView: View {
                     Button(tr("Refresh", "刷新")) { model.send(.refresh) }
                     Button(tr("Platform settings", "平台设置")) { model.send(.settings) }
                 } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 17)) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().passPointer()
                     .tint(muted).help(tr("View options", "显示选项"))
             }
         }.padding(.horizontal, 40).padding(.top, 41).frame(height: 77)
@@ -278,7 +280,7 @@ struct DashboardView: View {
             } label: {
                 Label(remainingFirst ? tr("Remaining", "按剩余比例") : tr("Activity", "按活跃时间"), systemImage: "arrow.up.arrow.down")
                     .font(.system(size: 12))
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(muted)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().passPointer().tint(muted)
         }.frame(height: 47).background(alignment: .bottom) { line.frame(height: 1) }
             .padding(.horizontal, 40).padding(.top, 10)
     }
@@ -487,7 +489,7 @@ struct DashboardView: View {
                     Divider()
                     Button(tr("Session details","会话详情")) { inspected = row }
                 } label: { Image(systemName: "ellipsis").frame(width: 26, height: 26) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().passPointer()
                 .tint(muted).help(tr("Session actions","会话操作"))
                 Spacer(minLength: 0)
                 if row.busy { ProgressView().controlSize(.small) }
@@ -496,7 +498,7 @@ struct DashboardView: View {
                         Text(tr("Resume", "续接")).frame(width: 78, height: 33)
                             .background(dark ? .white.opacity(0.1) : Color.white, in: RoundedRectangle(cornerRadius: 9))
                             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.12)))
-                    }.buttonStyle(PressFeedback()).disabled(row.busy)
+                    }.disabled(row.busy)
                 }
                 Button { sendSessionAction(.immediate, id: row.id) } label: {
                     Label(isAntigravity(row) ? tr("Copy instructions","复制交接指令") : tr("Handoff now","立即交接"),
@@ -504,7 +506,7 @@ struct DashboardView: View {
                         .font(.system(size: 13, weight: .medium)).foregroundColor(.white)
                         .padding(.horizontal, 15).frame(height: 33)
                         .background(Color(rgb: 0x286cf4), in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(PressFeedback()).disabled(row.busy)
+                }.disabled(row.busy)
             }
         }.padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 15)
     }
@@ -525,7 +527,7 @@ struct DashboardView: View {
                 providerIcon(row.provider, size: 32)
                 Text(sessionTitle(row)).font(.title2.bold()).lineLimit(2)
                 Spacer()
-                Button(tr("Done","完成")) { inspected = nil }.keyboardShortcut(.cancelAction)
+                Button(tr("Done","完成")) { inspected = nil }.keyboardShortcut(.cancelAction).passPointer()
             }
             HStack {
                 if !row.project.isEmpty {
@@ -559,7 +561,7 @@ struct DashboardView: View {
     private var notice: some View {
         HStack {
             Text(model.notice)
-            if let url = model.releasePage { Link(tr("View release","打开发布页"), destination: url) }
+            if let url = model.releasePage { Link(tr("View release","打开发布页"), destination: url).passPointer() }
             Spacer()
             Button { model.notice = ""; model.releasePage = nil } label: { Image(systemName: "xmark") }
         }.padding(.horizontal, 40).padding(.top, 12).foregroundColor(muted)
@@ -616,7 +618,7 @@ struct DashboardView: View {
                     Text(tr("Context","上下文")).tag(Trend.context)
                     Text(tr("Total","累计")).tag(Trend.total)
                     Text(tr("Daily","每日")).tag(Trend.daily)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                }.pickerStyle(.segmented).passPointer().labelsHidden().fixedSize()
             }
             if trend == .daily {
                 dailyChart
@@ -684,7 +686,7 @@ struct DashboardView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PassButtonStyle())
                 .help(tr("Show related session", "查看关联会话"))
             }
         }
@@ -760,12 +762,5 @@ private struct HoverWash: ViewModifier {
             .background(Color.primary.opacity(hovered ? 0.055 : 0), in: RoundedRectangle(cornerRadius: radius))
             .onHover { hovered = $0 }
             .animation(reduced ? nil : .easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-private struct PressFeedback: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.42)
     }
 }

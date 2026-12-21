@@ -18,7 +18,6 @@ struct QuickOverview: View {
                 VStack(spacing: 2) {
                     ForEach(model.rows.prefix(6)) { row in
                         Button { open(row.id) } label: { session(row) }
-                            .help([row.title, row.model, row.project].filter { !$0.isEmpty }.joined(separator: " · "))
                     }
                 }
             }
@@ -163,6 +162,7 @@ private struct OverviewButtonHighlight: ViewModifier {
                 in: RoundedRectangle(cornerRadius: 8)
             )
             .contentShape(Rectangle())
+            .passPointer()
             .onHover { hovered = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }
