@@ -1,5 +1,6 @@
 import Foundation
 import CoreServices
+import Darwin
 
 enum ProviderKind: String {
     case codex = "codex"
@@ -33,6 +34,11 @@ enum ProviderKind: String {
 
 final class ThreadState {
     let filePath: String
+    var parsedVersion: FileVersion?
+    func isCurrent() -> Bool {
+        var info = stat()
+        return stat(filePath, &info) == 0 && parsedVersion == FileVersion(info)
+    }
     var provider: ProviderKind = .codex
     var threadId: String = ""
     var originator: String = ""
@@ -50,6 +56,13 @@ final class ThreadState {
     var lastEvent: String = ""
     var lastAssistant: String = ""
     var users: [String] = []
+    var firstRequest = ""
+    var completedTurns = 0
+    func remember(_ text: String) {
+        if firstRequest.isEmpty { firstRequest = String(text.prefix(1200)) }
+        users.append(String(text.prefix(400)))
+        if users.count > 5 { users.removeFirst(users.count - 5) }
+    }
     var customTitle: String = ""
     var createdThread: Bool = false
     var lastActivity: Date = Date.distantPast
@@ -65,6 +78,7 @@ final class ThreadState {
 
     func detachedCopy() -> ThreadState {
         let copy = ThreadState(filePath: filePath)
+        copy.parsedVersion = parsedVersion
         copy.provider = provider
         copy.threadId = threadId
         copy.originator = originator
@@ -81,6 +95,8 @@ final class ThreadState {
         copy.compactions = compactions
         copy.lastEvent = lastEvent
         copy.lastAssistant = lastAssistant
+        copy.firstRequest = firstRequest
+        copy.completedTurns = completedTurns
         copy.users = users
         copy.customTitle = customTitle
         copy.createdThread = createdThread
@@ -94,11 +110,52 @@ final class ThreadState {
     }
 }
 
+struct FileVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: UInt64
+    let mtime: Date
+    let ctime: Date
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = UInt64(info.st_size)
+        mtime = Self.date(info.st_mtimespec)
+        ctime = Self.date(info.st_ctimespec)
+    }
+
+    private static func date(_ time: timespec) -> Date {
+        Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
+    }
+}
+
+private struct FileCheckpoint: Equatable {
+    let head: Data
+    let tail: Data
+
+    init(handle: FileHandle, size: UInt64) throws {
+        let count = Int(min(size, 4096))
+        try handle.seek(toOffset: 0)
+        head = try handle.read(upToCount: count) ?? Data()
+        try handle.seek(toOffset: size - UInt64(count))
+        tail = try handle.read(upToCount: count) ?? Data()
+        guard head.count == count, tail.count == count else { throw CocoaError(.fileReadUnknown) }
+    }
+}
+
 private struct FileCursor {
-    var offset: UInt64 = 0
-    var size: UInt64 = 0
-    var mtime: Date = Date.distantPast
-    var needsHeadMeta = false
+    let version: FileVersion
+    let checkpoint: FileCheckpoint
+    let partialLine: Data
+}
+
+private final class MonitorEventContext {
+    weak var monitor: RolloutMonitor?
+
+    init(_ monitor: RolloutMonitor) {
+        self.monitor = monitor
+    }
 }
 
 final class RolloutMonitor {
@@ -114,6 +171,11 @@ final class RolloutMonitor {
     private var states: [String: ThreadState] = [:]
     private var titles: [String: String] = [:]
     private var indexMtime: Date = Date.distantPast
+    private var lastHistoricalScan = Date.distantPast
+    private var codexEventPaths: Set<String> = []
+    private var scanHistoryForEvents = false
+    private var eventReloadScheduled = false
+    private var eventsPending = false
     private var lastCleanup: Date = Date.distantPast
     private var fseventStream: FSEventStreamRef?
     private let fractionalISOFormatter: ISO8601DateFormatter = {
@@ -130,6 +192,7 @@ final class RolloutMonitor {
     // so a 1s tick plus bursts of FSEvents can never flood the queue.
     private let stateLock = NSLock()
     private var reloadPending = false
+    private var reloadAgain = false
     private var updateScheduled = false
     // Published copies are read-only within the monitor. Each consumer gets its own copy.
     private var publishedSnapshot: [ThreadState] = []
@@ -166,31 +229,48 @@ final class RolloutMonitor {
         publishedTitles = titles
     }
 
+    deinit {
+        if let stream = fseventStream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
     func start() {
-        startFSEvents()
+        queue.sync { startFSEvents() }
     }
 
     private func startFSEvents() {
+        guard fseventStream == nil else { return }
         let fm = FileManager.default
         var watch: [String] = []
         for dir in [sessionsDir, claudeProjectsDir, workbuddyProjectsDir] {
-            if fm.fileExists(atPath: dir.path) { watch.append(dir.path) }
+            if fm.fileExists(atPath: dir.path) { watch.append(dir.resolvingSymlinksInPath().path) }
         }
-        if watch.isEmpty { watch.append(codexHome.path) }
+        if watch.isEmpty { watch.append(codexHome.resolvingSymlinksInPath().path) }
         let paths = watch as CFArray
+        let eventContext = MonitorEventContext(self)
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passUnretained(eventContext).toOpaque(),
+            retain: { info in
+                guard let info else { return nil }
+                return UnsafeRawPointer(Unmanaged<MonitorEventContext>.fromOpaque(info).retain().toOpaque())
+            },
+            release: { info in
+                if let info { Unmanaged<MonitorEventContext>.fromOpaque(info).release() }
+            },
             copyDescription: nil
         )
-        let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
-            guard let info = info else { return }
-            let monitor = Unmanaged<RolloutMonitor>.fromOpaque(info).takeUnretainedValue()
-            monitor.queue.asyncAfter(deadline: .now() + 0.35) {
-                monitor.reload()
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info,
+                  let monitor = Unmanaged<MonitorEventContext>.fromOpaque(info).takeUnretainedValue().monitor else { return }
+            let eventPaths = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as NSArray
+            let events = zip(eventPaths, UnsafeBufferPointer(start: flags, count: count)).compactMap { path, flags in
+                (path as? String).map { (path: $0, flags: flags) }
             }
+            monitor.receiveFileEvents(events)
         }
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagUseCFTypes)
         guard let stream = FSEventStreamCreate(
@@ -202,30 +282,77 @@ final class RolloutMonitor {
             0.4,
             flags
         ) else { return }
-        fseventStream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
-        FSEventStreamStart(stream)
+        if FSEventStreamStart(stream) {
+            fseventStream = stream
+        } else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
+    func receiveFileEvents(_ events: [(path: String, flags: FSEventStreamEventFlags)]) {
+        queue.async { [weak self] in self?.mergeFileEvents(events) }
+    }
+
+    private func mergeFileEvents(_ events: [(path: String, flags: FSEventStreamEventFlags)]) {
+        let configuredRoot = sessionsDir.standardizedFileURL.path
+        let resolvedRoot: String
+        if let resolved = realpath(configuredRoot, nil) {
+            resolvedRoot = String(cString: resolved)
+            free(resolved)
+        } else {
+            resolvedRoot = configuredRoot
+        }
+        for (path, flags) in events {
+            if flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
+                scanHistoryForEvents = true
+            }
+            guard let root = [configuredRoot, resolvedRoot].first(where: { path == $0 || path.hasPrefix($0 + "/") }) else { continue }
+            if flags & UInt32(kFSEventStreamEventFlagItemIsDir) != 0 || path == root {
+                scanHistoryForEvents = true
+            } else if path.hasSuffix(".jsonl") {
+                codexEventPaths.insert(sessionsDir.path + path.dropFirst(root.count))
+            }
+        }
+        eventsPending = true
+        guard !eventReloadScheduled else { return }
+        eventReloadScheduled = true
+        queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.eventReloadScheduled = false
+            if self.eventsPending { self.reload() }
+        }
     }
 
     func reload() {
-        stateLock.lock()
-        if reloadPending {
-            stateLock.unlock()
-            return
+        let enqueue = stateLock.withLock {
+            if reloadPending {
+                reloadAgain = true
+                return false
+            }
+            reloadPending = true
+            return true
         }
-        reloadPending = true
-        stateLock.unlock()
+        if enqueue { enqueueReload() }
+    }
+
+    private func enqueueReload() {
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
+            // Requests already queued are covered by this pass.
+            self.stateLock.withLock { self.reloadAgain = false }
             self.reloadLocked()
-            self.stateLock.lock()
-            self.reloadPending = false
-            self.stateLock.unlock()
+            let again = self.stateLock.withLock {
+                self.reloadPending = self.reloadAgain
+                return self.reloadAgain
+            }
+            if again { self.enqueueReload() }
         }
     }
 
     func reloadSync() -> [ThreadState] {
-        let published = queue.sync { reloadLocked() }
+        let published = queue.sync { reloadLocked(searchHistory: true) }
         return published.map { $0.detachedCopy() }
     }
 
@@ -253,17 +380,18 @@ final class RolloutMonitor {
     }
 
     @discardableResult
-    private func reloadLocked() -> [ThreadState] {
+    private func reloadLocked(searchHistory: Bool = false) -> [ThreadState] {
+        eventsPending = false
         loadTitles()
         let now = Date()
-        let subagentParents = scanCodex(now: now)
+        let subagentParents = scanCodex(now: now, searchHistory: searchHistory)
         scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now)
         scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now)
 
         // Cleanup old files.
         if now.timeIntervalSince(lastCleanup) > 600 {
             lastCleanup = now
-            for (path, cur) in cursors where now.timeIntervalSince(cur.mtime) > 48 * 3600 {
+            for (path, cur) in cursors where now.timeIntervalSince(cur.version.mtime) > 48 * 3600 {
                 cursors.removeValue(forKey: path)
                 states.removeValue(forKey: path)
             }
@@ -276,9 +404,13 @@ final class RolloutMonitor {
             return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
         }.map { $0.detachedCopy() }
         let published = Array(snap)
+        var currentTitles = titles
+        for state in states.values where !state.customTitle.isEmpty && currentTitles[state.threadId] == nil {
+            currentTitles[state.threadId] = state.customTitle
+        }
         stateLock.lock()
         publishedSnapshot = published
-        publishedTitles = titles
+        publishedTitles = currentTitles
         publishedSubagentParents = subagentParents
         let needSchedule = !updateScheduled
         if needSchedule { updateScheduled = true }
@@ -298,68 +430,55 @@ final class RolloutMonitor {
 
     // MARK: - Codex (nested sessions/YYYY/MM/DD/*.jsonl)
 
-    private func scanCodex(now: Date) -> [String: Date] {
-        var recentDirs: [URL] = []
-        let cal = Calendar.current
-        for off in 0...2 {
-            if let d = cal.date(byAdding: .day, value: -off, to: now) {
-                let comps = cal.dateComponents([.year, .month, .day], from: d)
-                if let y = comps.year, let mo = comps.month, let da = comps.day {
-                    let dir = sessionsDir.appendingPathComponent(String(format: "%04d/%02d/%02d", y, mo, da))
-                    if FileManager.default.fileExists(atPath: dir.path) {
-                        recentDirs.append(dir)
-                    }
+    private func scanCodex(now: Date, searchHistory: Bool) -> [String: Date] {
+        let fm = FileManager.default
+        var paths = codexEventPaths
+        codexEventPaths.removeAll()
+        for (path, state) in states where state.provider == .codex {
+            paths.insert(path)
+        }
+        // FSEvents discovers appends in old date directories between periodic scans.
+        if searchHistory || scanHistoryForEvents || now.timeIntervalSince(lastHistoricalScan) >= 60 {
+            scanHistoryForEvents = false
+            lastHistoricalScan = now
+            if let files = fm.enumerator(at: sessionsDir, includingPropertiesForKeys: [], options: [.skipsHiddenFiles]) {
+                for case let url as URL in files where url.pathExtension == "jsonl" {
+                    paths.insert(url.path)
                 }
+            }
+        } else {
+            let cal = Calendar.current
+            for off in 0...2 {
+                guard let date = cal.date(byAdding: .day, value: -off, to: now) else { continue }
+                let parts = cal.dateComponents([.year, .month, .day], from: date)
+                guard let y = parts.year, let m = parts.month, let d = parts.day else { continue }
+                let dir = sessionsDir.appendingPathComponent(String(format: "%04d/%02d/%02d", y, m, d))
+                paths.formUnion(sessionPaths(in: dir))
             }
         }
 
         var activeSubagentParents: [String: Date] = [:]
-
-        for dir in recentDirs {
-            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
-            for url in files where url.pathExtension == "jsonl" {
-                let path = url.path
-                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let mtime = values?.contentModificationDate ?? Date.distantPast
-                let size = UInt64(values?.fileSize ?? 0)
-                // Skip files untouched for more than 24h unless we already track them recently.
-                if now.timeIntervalSince(mtime) > 24 * 3600 { continue }
-
-                var cursor = cursors[path] ?? FileCursor()
-                let state: ThreadState
-                if let existing = states[path], size >= max(cursor.size, cursor.offset) {
-                    state = existing
-                } else {
-                    // File was truncated or replaced.
-                    cursor = FileCursor()
-                    state = ThreadState(filePath: path)
-                }
-                if (size != cursor.size || mtime != cursor.mtime),
-                   parseNewLines(url: url, state: state, cursor: &cursor) {
-                    cursor.size = size
-                    cursor.mtime = mtime
-                    cursors[path] = cursor
-                    states[path] = state
-                }
-                if state.lastActivity == Date.distantPast {
-                    state.lastActivity = mtime
-                }
-                // Subagent metadata: track active subagents per parent.
-                if state.originator == "Codex Desktop", state.sourceIsDict {
-                    if let parent = state.parentId, now.timeIntervalSince(mtime) < 150 {
-                        activeSubagentParents[parent] = max(activeSubagentParents[parent] ?? .distantPast, mtime)
-                    }
-                }
-            }
+        for path in paths {
+            guard let state = refreshFile(path: path, provider: .codex, now: now),
+                  state.originator == "Codex Desktop", state.sourceIsDict,
+                  let parent = state.parentId, let mtime = cursors[path]?.version.mtime,
+                  now.timeIntervalSince(mtime) < 150 else { continue }
+            activeSubagentParents[parent] = max(activeSubagentParents[parent] ?? .distantPast, mtime)
         }
         return activeSubagentParents
     }
 
     // MARK: - Claude Code / WorkBuddy (flat <projects>/<project>/<session>.jsonl)
 
+    private func sessionPaths(in dir: URL) -> [String] {
+        let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [], options: [.skipsHiddenFiles])
+        return (files ?? []).filter { $0.pathExtension == "jsonl" }.map(\.path)
+    }
+
     private func scanProjectDir(provider: ProviderKind, root: URL, now: Date) {
         let fm = FileManager.default
-        guard let projects = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return }
+        let projects = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])) ?? []
+        var paths = Set(states.values.lazy.filter { $0.provider == provider }.map(\.filePath))
         for proj in projects {
             let values = try? proj.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values?.isDirectory != true {
@@ -368,107 +487,121 @@ final class RolloutMonitor {
                 guard values?.isSymbolicLink == true,
                       fm.fileExists(atPath: proj.path, isDirectory: &isDir), isDir.boolValue else { continue }
             }
-            guard let files = try? fm.contentsOfDirectory(at: proj, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
-            for url in files where url.pathExtension == "jsonl" {
-                let path = url.path
-                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let mtime = values?.contentModificationDate ?? Date.distantPast
-                let size = UInt64(values?.fileSize ?? 0)
-                if now.timeIntervalSince(mtime) > 24 * 3600 { continue }
-
-                func freshState() -> ThreadState {
-                    let s = ThreadState(filePath: path)
-                    s.provider = provider
-                    s.threadId = url.deletingPathExtension().lastPathComponent
-                    return s
-                }
-                var cursor = cursors[path] ?? FileCursor()
-                var state = states[path] ?? freshState()
-                if state.provider != provider || size < max(cursor.size, cursor.offset) {
-                    cursor = FileCursor()
-                    state = freshState()
-                }
-                if cursor.offset == 0 && size > 4_000_000 {
-                    // Large session logs: only read the tail on first load (keeps startup fast; current context lives at the end).
-                    cursor.offset = size - 2_000_000
-                    cursor.needsHeadMeta = true
-                }
-                if size != cursor.size || mtime != cursor.mtime {
-                    guard parseNewLines(url: url, state: state, cursor: &cursor) else { continue }
-                    cursor.size = size
-                    cursor.mtime = mtime
-                }
-                if state.lastActivity == Date.distantPast {
-                    state.lastActivity = mtime
-                }
-                if cursor.needsHeadMeta {
-                    cursor.needsHeadMeta = state.customTitle.isEmpty && !loadHeadMeta(url: url, state: state)
-                }
-                cursors[path] = cursor
-                states[path] = state
-                if !state.customTitle.isEmpty && titles[state.threadId] == nil {
-                    titles[state.threadId] = state.customTitle
-                }
-            }
+            paths.formUnion(sessionPaths(in: proj))
         }
+        for path in paths { _ = refreshFile(path: path, provider: provider, now: now) }
     }
 
-    /// Reads only the first 256 KB to recover title metadata that lives at the top of the log
-    /// (needed when the initial cursor starts from the tail of a very large file).
-    private func loadHeadMeta(url: URL, state: ThreadState) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? fh.close() }
-        guard let data = try? fh.read(upToCount: 262_144) else { return false }
-        guard let lastNewline = data.lastIndex(of: 0x0A) else { return true }
-        for slice in data[..<lastNewline].split(separator: 0x0A) {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(slice)) as? [String: Any] else { continue }
-            if state.provider == .workbuddy, (obj["type"] as? String) == "ai-title", let t = obj["aiTitle"] as? String, !t.isEmpty {
-                state.customTitle = t
-                titles[state.threadId] = t
-                return true
-            }
-            if state.provider == .claude, (obj["type"] as? String) == "user", (obj["isSidechain"] as? Bool) != true, (obj["isMeta"] as? Bool) != true {
-                let t = claudeText(obj["message"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty && !t.hasPrefix("<") && !t.hasPrefix("[Request interrupted") && !t.hasPrefix("Caveat:") {
-                    state.customTitle = String(t.prefix(40))
-                    titles[state.threadId] = state.customTitle
-                    return true
+    private func removeFile(at path: String) {
+        cursors.removeValue(forKey: path)
+        states.removeValue(forKey: path)
+    }
+
+    private func refreshFile(path: String, provider: ProviderKind, now: Date) -> ThreadState? {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { removeFile(at: path) }
+            return nil
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            removeFile(at: path)
+            return nil
+        }
+        let version = FileVersion(info)
+        guard now.timeIntervalSince(version.mtime) <= 24 * 3600 else { return nil }
+        let existing = states[path]
+        let previous = cursors[path]
+        if existing?.provider == provider, previous?.version == version { return existing }
+
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        // The path may have changed between stat and open.
+        guard fstat(handle.fileDescriptor, &info) == 0,
+              info.st_dev == version.device, info.st_ino == version.inode,
+              UInt64(info.st_size) >= version.size else { return nil }
+
+        do {
+            var offset: UInt64 = 0
+            var partial = Data()
+            let state: ThreadState
+            if let previous, let existing, existing.provider == provider,
+               previous.version.device == version.device, previous.version.inode == version.inode,
+               version.size > previous.version.size,
+               try FileCheckpoint(handle: handle, size: previous.version.size) == previous.checkpoint {
+                offset = previous.version.size
+                partial = previous.partialLine
+                state = existing.detachedCopy()
+            } else {
+                // Replay a truncated, replaced or rewritten file from an empty state.
+                state = ThreadState(filePath: path)
+                state.provider = provider
+                if provider != .codex {
+                    state.threadId = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
                 }
             }
+            let checkpoint = try FileCheckpoint(handle: handle, size: version.size)
+            try parseNewLines(handle: handle, from: offset, through: version.size, state: state, partial: &partial)
+            guard fstat(handle.fileDescriptor, &info) == 0 else { return nil }
+            if FileVersion(info) != version {
+                // Accept a concurrent append when this version's checkpoints still match.
+                guard UInt64(info.st_size) > version.size,
+                      try FileCheckpoint(handle: handle, size: version.size) == checkpoint else { return nil }
+            }
+            if state.lastActivity == .distantPast { state.lastActivity = version.mtime }
+            state.parsedVersion = partial.isEmpty ? version : nil
+            cursors[path] = FileCursor(version: version, checkpoint: checkpoint, partialLine: partial)
+            states[path] = state
+            return state
+        } catch {
+            // Keep state and cursor paired so a retry never counts the same rows twice.
+            return nil
         }
-        return true
     }
 
     // MARK: - Line parsing
 
-    private func parseNewLines(url: URL, state: ThreadState, cursor: inout FileCursor) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? fh.close() }
-        do {
-            try fh.seek(toOffset: cursor.offset)
-        } catch { return false }
-        let data: Data
-        do {
-            guard let bytes = try fh.readToEnd() else { return true }
-            data = bytes
-        } catch { return false }
-        // Process only complete lines; leave partial trailing line for next read.
-        let lastNewline = data.lastIndex(of: 0x0A)
-        guard let lastNL = lastNewline else { return true }
-        let processLen = data.distance(from: data.startIndex, to: lastNL) + 1
-        let chunk = data.prefix(processLen)
-        let lines = chunk.split(separator: 0x0A)
-        for lineSlice in lines {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(lineSlice)) as? [String: Any] else { continue }
-            switch state.provider {
-            case .codex: applyCodex(obj: obj, to: state)
-            case .claude: applyClaude(obj: obj, to: state)
-            case .workbuddy: applyWorkBuddy(obj: obj, to: state)
-            case .zcode: break
+    private func parseNewLines(handle: FileHandle, from offset: UInt64, through size: UInt64,
+                               state: ThreadState, partial: inout Data) throws {
+        try handle.seek(toOffset: offset)
+        var remaining = size - offset
+        while remaining > 0 {
+            try autoreleasepool {
+                let count = Int(min(remaining, 256 * 1024))
+                guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                chunk.withUnsafeBytes { bytes in
+                    guard let start = bytes.baseAddress else { return }
+                    var index = 0
+                    while index < bytes.count {
+                        guard let newline = memchr(start + index, 0x0A, bytes.count - index) else {
+                            partial.append(chunk[index...])
+                            break
+                        }
+                        let end = start.distance(to: UnsafeRawPointer(newline))
+                        if !partial.isEmpty {
+                            partial.append(chunk[index..<end])
+                            applyLine(partial, to: state)
+                            partial = Data()
+                        } else if index < end {
+                            applyLine(chunk[index..<end], to: state)
+                        }
+                        index = end + 1
+                    }
+                }
+                remaining -= UInt64(chunk.count)
             }
         }
-        cursor.offset += UInt64(processLen)
-        return true
+    }
+
+    private func applyLine(_ line: Data, to state: ThreadState) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        switch state.provider {
+        case .codex: applyCodex(obj: obj, to: state)
+        case .claude: applyClaude(obj: obj, to: state)
+        case .workbuddy: applyWorkBuddy(obj: obj, to: state)
+        case .zcode: break
+        }
     }
 
     // MARK: Codex parser
@@ -521,6 +654,7 @@ final class RolloutMonitor {
             case "task_started":
                 state.lastEvent = "task_started"
             case "task_complete":
+                state.completedTurns += 1
                 state.lastEvent = "task_complete"
                 if let msg = payload["last_agent_message"] as? String, !msg.isEmpty {
                     state.lastAssistant = msg
@@ -530,8 +664,7 @@ final class RolloutMonitor {
                     }
                 }
             case "turn_aborted":
-                // User interrupted the turn: treat as idle again so it can be handed off later.
-                state.lastEvent = "task_complete"
+                state.lastEvent = "turn_aborted"
             case "context_compacted", "compacted":
                 state.compactions += 1
             default:
@@ -553,8 +686,7 @@ final class RolloutMonitor {
                     let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let skip = t.isEmpty || t.hasPrefix("# AGENTS.md") || t.hasPrefix("<environment_context>") || t.hasPrefix("<subagent_notification>") || t.hasPrefix("<skill>") || t.hasPrefix("This is an app-generated request") || t.hasPrefix("<permissions instructions>") || t.hasPrefix("<hook_prompt") || t.hasPrefix("<turn_aborted>")
                     if !skip {
-                        state.users.append(String(t.prefix(400)))
-                        if state.users.count > 5 { state.users.removeFirst(state.users.count - 5) }
+                        state.remember(t)
                     }
                 }
             }
@@ -592,8 +724,7 @@ final class RolloutMonitor {
             let t = claudeText(obj["message"]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
             if t.hasPrefix("<") || t.hasPrefix("[Request interrupted") || t.hasPrefix("Caveat:") { return }
-            state.users.append(String(t.prefix(400)))
-            if state.users.count > 5 { state.users.removeFirst(state.users.count - 5) }
+            state.remember(t)
             if state.customTitle.isEmpty { state.customTitle = String(t.prefix(40)) }
             // A new user turn started: defer handoff until the assistant finishes replying.
             state.lastEvent = "task_started"
@@ -621,6 +752,7 @@ final class RolloutMonitor {
             if stop == "tool_use" || stop == "pause_turn" {
                 state.lastEvent = "task_started"
             } else if !stop.isEmpty {
+                state.completedTurns += 1
                 state.lastEvent = "task_complete"
             }
         case "system":
@@ -674,7 +806,6 @@ final class RolloutMonitor {
         case "ai-title":
             if let t = obj["aiTitle"] as? String, !t.isEmpty {
                 state.customTitle = t
-                titles[state.threadId] = t
             }
             if let cwd = obj["cwd"] as? String, !cwd.isEmpty, state.cwd.isEmpty { state.cwd = cwd }
             if let sid = obj["sessionId"] as? String, !sid.isEmpty { state.threadId = sid }
@@ -695,12 +826,12 @@ final class RolloutMonitor {
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     state.lastAssistant = text
                 }
+                state.completedTurns += 1
                 state.lastEvent = "task_complete"
             } else if role == "user" {
                 let t = cleanWBUserText(wbText(obj["content"]))
                 guard !t.isEmpty else { return }
-                state.users.append(String(t.prefix(400)))
-                if state.users.count > 5 { state.users.removeFirst(state.users.count - 5) }
+                state.remember(t)
                 if state.customTitle.isEmpty { state.customTitle = String(t.prefix(40)) }
                 state.lastEvent = "task_started"
             }

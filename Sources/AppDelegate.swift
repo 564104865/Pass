@@ -2,71 +2,9 @@ import AppKit
 import ServiceManagement
 import UserNotifications
 
-enum Prefs {
-    static let triggerMode = "triggerMode"                 // "remainingPct" | "remainingTokens" | "totalTokens"
-    static let remainingPctThreshold = "remainingPctThreshold" // Double, e.g. 12
-    static let remainingThreshold = "remainingThreshold"   // Int, e.g. 30000
-    static let totalTokensThreshold = "totalTokensThreshold" // Int, cumulative context tokens, e.g. 9_000_000
-    static let legacyPercentThreshold = "percentThreshold"
-    static let displayMode = "displayMode"                 // 0 remaining %, 1 remaining/window, 2 model+remaining
-    static let statusSource = "statusSource"               // "auto" | "codex" | "claude" | "workbuddy"
-    static let handoffStrategy = "handoffStrategy"         // "summary" (new session seeded with summary) | "resume" (continue original session)
-    static let codexHandoffVia = "codexHandoffVia"         // "appserver" (Pass creates the new thread directly) | "queue" (old thread creates it)
-    static let archivedSessions = "archivedSessions"       // [String] "provider:threadId"
-    static let messageTemplate = "messageTemplate"
-    static let generateSummary = "generateSummary"
-    static let snoozeStepPct = "snoozeStepPct"
-    static let paused = "paused"
-    static let migratedV2 = "migratedV2"
-
-    static let oldDefaultTemplate = "$codex-handoff 自动交接：当前会话上下文已用 {pct}%（{used}/{window} tokens，剩余 {remaining}）。请按 codex-handoff skill 流程立即创建新任务继续当前工作。"
-    static let defaultTemplate = "自动交接：当前会话上下文剩余 {rem_pct}%（窗口 {window} tokens，剩余 {remaining}）。请立即新建一个任务/Thread 继续当前工作（不要在当前会话里继续），并以文末的交接摘要为起点，不要重复已完成的部分。"
-
-    static func register(in d: UserDefaults = .standard) {
-        // Older versions allowed silent handoffs and native database writes.
-        d.removeObject(forKey: "autoConfirm")
-        d.removeObject(forKey: "autoArchive")
-        d.register(defaults: [
-            triggerMode: "totalTokens",
-            remainingPctThreshold: 12.0,
-            remainingThreshold: 30000,
-            totalTokensThreshold: 9_000_000,
-            displayMode: 1,
-            statusSource: "auto",
-            handoffStrategy: "summary",
-            codexHandoffVia: "appserver",
-            archivedSessions: [String](),
-            messageTemplate: defaultTemplate,
-            generateSummary: true,
-            Privacy.history: true,
-            Privacy.retention: 30,
-            snoozeStepPct: 5.0,
-            paused: false,
-        ])
-        if !d.bool(forKey: migratedV2) {
-            // Migrate legacy "used percent" settings to the remaining-window model.
-            let oldMode = d.string(forKey: triggerMode) ?? ""
-            if oldMode == "percent" || oldMode.isEmpty {
-                let oldUsed = d.object(forKey: legacyPercentThreshold) as? Double
-                let rem = max(1.0, min(99.0, 100.0 - (oldUsed ?? 88.0)))
-                d.set(rem, forKey: remainingPctThreshold)
-                d.set("remainingPct", forKey: triggerMode)
-            }
-            if let tpl = d.string(forKey: messageTemplate), tpl == oldDefaultTemplate || tpl.contains("已用 {pct}%") {
-                d.set(defaultTemplate, forKey: messageTemplate)
-            }
-            d.set(true, forKey: migratedV2)
-        }
-        // The old default referenced a codex-handoff skill that no longer exists; migrate it too.
-        if let tpl = d.string(forKey: messageTemplate), tpl.contains("codex-handoff") {
-            d.set(defaultTemplate, forKey: messageTemplate)
-        }
-    }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private var monitor: RolloutMonitor { RolloutMonitor.shared }
+    var monitor: RolloutMonitor { RolloutMonitor.shared }
     private var threads: [ThreadState] = []
     private var timer: Timer?
     private var isPrompting = false
@@ -97,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var strategyPopup: NSPopUpButton?
     private var codexViaPopup: NSPopUpButton?
     private var sessions = SessionList()
+    private let coordinator = HandoffCoordinator()
+    private var nextScan = Date.distantPast
     private var automaticSources = [String: (Date, UInt64)]()
     private var busyUntil = [String: Date]()
     private var deliveries = [String: PendingDelivery]() {
@@ -133,6 +73,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.refreshUI()
         }
         monitor.start()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rescan),
+            name: NSWorkspace.didWakeNotification, object: nil)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -193,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        monitor.reload()
         menu.removeAllItems()
         let live = threads.filter { ($0.window > 0 || $0.used > 0) && !isArchived($0) }
         let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
@@ -259,8 +202,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(archItem)
         }
 
+        let rules = NSMenuItem(title: "分平台触发规则…", action: #selector(editRules), keyEquivalent: "")
+        rules.target = self
+        menu.addItem(rules)
+        let history = NSMenuItem(title: "交接历史（\(coordinator.history.count)）", action: nil, keyEquivalent: "")
+        let list = NSMenu()
+        for entry in coordinator.history {
+            list.addItem(NSMenuItem(title: entry, action: nil, keyEquivalent: ""))
+        }
+        let clearHistory = NSMenuItem(title: "清空本机历史", action: #selector(clearHistory), keyEquivalent: "")
+        clearHistory.target = self
+        list.addItem(clearHistory)
+        history.submenu = list
+        menu.addItem(history)
         for key in deliveries.keys.sorted() {
-            let clear = NSMenuItem(title: "待确认 · \(key.prefix(16))… · 解除防重复发送", action: #selector(clearDelivery(_:)), keyEquivalent: "")
+            let clear = NSMenuItem(title: "\(deliveries[key]?.phase.label ?? "待确认") · \(key.prefix(16))… · 解除防重复发送", action: #selector(clearDelivery(_:)), keyEquivalent: "")
             clear.target = self
             clear.representedObject = key
             menu.addItem(clear)
@@ -420,6 +376,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.submenu = sub
             return item
         }
+        let reminder = coordinator.reminder(sessionKey(cur))
+        let mute = NSMenuItem(title: reminder == nil ? "忽略此会话的自动提醒" : "恢复自动提醒（\(reminder!.title)）",
+                              action: #selector(toggleReminder(_:)), keyEquivalent: "")
+        mute.representedObject = sessionKey(cur)
+        mute.target = self
+        sub.addItem(mute)
         let pending = deliveries[sessionKey(cur)] != nil
         let actionItem = NSMenuItem(title: pending ? "等待投递回执…" : cur.triggering ? "正在交接…" : "立即交接此会话", action: #selector(handoffSession(_:)), keyEquivalent: "")
         actionItem.target = self
@@ -490,7 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func projectPath(_ t: ThreadState) -> String {
+    func projectPath(_ t: ThreadState) -> String {
         var p = t.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.hasPrefix("file://") { p = String(p.dropFirst(7)) }
         while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
@@ -522,8 +484,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Trigger engine
 
+    @objc private func clearHistory() { coordinator.clearHistory() }
+    @MainActor @objc private func editRules() {
+        guard !isPrompting else { return }
+        isPrompting = true
+        defer { isPrompting = false }
+        TriggerRules.edit()
+    }
+    @objc private func toggleReminder(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String,
+              let t = threads.first(where: { sessionKey($0) == key }) else { return }
+        if coordinator.reminder(key) == nil {
+            coordinator.postpone(key, session: t, choice: .ignore)
+        } else {
+            coordinator.clear(key)
+        }
+    }
+
     private func tick() {
-        monitor.reload()
+        if nextScan <= Date() {
+            nextScan = Date().addingTimeInterval(30)
+            monitor.reload()
+        }
         checkDeliveries()
         automaticSources = automaticSources.filter { key, _ in threads.contains { $0.triggering && sessionKey($0) == key } }
         guard !UserDefaults.standard.bool(forKey: Prefs.paused) else { return }
@@ -543,19 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let created = (try? FileManager.default.attributesOfItem(atPath: t.filePath))?[.creationDate] as? Date
                 if let c = created, now.timeIntervalSince(c) < 120 { continue }
             }
-            // Only hand off after the turn finished; while Codex/Claude is still replying we defer to a later tick.
-            guard t.lastEvent == "task_complete" else { continue }
-            guard now.timeIntervalSince(t.lastActivity) > 3 else { continue }
-            // Only auto-prompt for sessions that were active recently (avoid nagging about old idle sessions at launch).
-            guard now.timeIntervalSince(t.lastActivity) < 900 else { continue }
-            let mode = UserDefaults.standard.string(forKey: Prefs.triggerMode) ?? "totalTokens"
-            if mode == "totalTokens" {
-                guard t.totalTokens > 0 else { continue }
-                guard t.totalTokens >= t.snoozeUntilTotal else { continue }
-            } else {
-                guard t.window > 0, t.used > 0 else { continue }
-                guard pctValue(t) >= t.snoozeUntilPct else { continue }
-            }
+            guard coordinator.canPrompt(sessionKey(t), session: t, now: now) else { continue }
             guard thresholdReached(t) else { continue }
             guard !monitor.isSubagentActive(parentId: t.threadId) else { continue }
             requestHandoff(t, source: .threshold)
@@ -563,21 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func thresholdReached(_ t: ThreadState) -> Bool {
-        let mode = UserDefaults.standard.string(forKey: Prefs.triggerMode) ?? "totalTokens"
-        if mode == "totalTokens" {
-            let limit = UserDefaults.standard.integer(forKey: Prefs.totalTokensThreshold)
-            return limit > 0 && t.totalTokens >= limit
-        }
-        let remaining = t.window - t.used
-        if mode == "remainingTokens" {
-            let limit = UserDefaults.standard.integer(forKey: Prefs.remainingThreshold)
-            return remaining <= limit
-        }
-        let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 100
-        let limit = UserDefaults.standard.double(forKey: Prefs.remainingPctThreshold)
-        return remPct <= limit
-    }
+    private func thresholdReached(_ t: ThreadState) -> Bool { TriggerRules.matches(t) }
 
     /// Extra guard: the rollout file is still being written, Codex Desktop records an active turn,
     /// or there are queued messages waiting to be delivered — treat the session as busy and defer.
@@ -611,37 +567,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func bumpSnooze(_ t: ThreadState) {
-        let step = min(1, max(0.01, UserDefaults.standard.double(forKey: Prefs.snoozeStepPct) / 100.0))
-        let mode = UserDefaults.standard.string(forKey: Prefs.triggerMode) ?? "totalTokens"
-        if mode == "totalTokens" {
-            let limit = max(1, UserDefaults.standard.integer(forKey: Prefs.totalTokensThreshold))
-            t.snoozeUntilTotal = max(t.snoozeUntilTotal, t.totalTokens + min(Int.max - t.totalTokens, max(1, Int(Double(min(limit, Int.max / 2)) * step))))
-            log("thread \(t.threadId): snoozed until totalTokens \(t.snoozeUntilTotal)")
-        } else {
-            t.snoozeUntilPct = max(t.snoozeUntilPct, pctValue(t) + step)
-            log("thread \(t.threadId): snoozed until usedPct \(String(format: "%.3f", t.snoozeUntilPct))")
-        }
+        let key = sessionKey(t)
+        if coordinator.reminder(key) != .ignore { coordinator.postpone(key, session: t, choice: .nextTurn) }
     }
 
     private func requestHandoff(_ t: ThreadState, source: HandoffRequest) {
         guard !isPrompting, !t.triggering, deliveries[sessionKey(t)] == nil else { return }
-        if source != .threshold {
-            executeRequest(t, source: source)
-            return
-        }
         isPrompting = true
-
-        // Keep slow SQLite checks off the AppKit event loop.
-        DispatchQueue.global(qos: .utility).async {
-            let busy = self.isThreadBusy(t, now: Date())
+        let before = fileStat(t.filePath)
+        let resume = source == .resume || UserDefaults.standard.string(forKey: Prefs.handoffStrategy) == "resume"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let busy = source == .threshold && (!t.isCurrent() || self.isThreadBusy(t, now: Date()))
+            let draft = busy ? nil : self.makeDraft(t, resume: resume)
             DispatchQueue.main.async {
                 self.isPrompting = false
-                guard !busy, let current = self.currentCandidate(t),
-                      !UserDefaults.standard.bool(forKey: Prefs.paused) else {
+                guard let draft, let current = self.currentCandidate(t),
+                      source != .threshold || (t.isCurrent() && current.isCurrent()),
+                      before == self.fileStat(current.filePath),
+                      source != .threshold || (!UserDefaults.standard.bool(forKey: Prefs.paused)
+                        && self.thresholdReached(current)
+                        && self.coordinator.canPrompt(self.sessionKey(current), session: current)) else {
                     self.busyUntil[self.sessionKey(t)] = Date().addingTimeInterval(10)
+                    self.lastHandoffNote = "会话状态已变化，未发送。"
                     return
                 }
-                self.executeRequest(current, source: source)
+                self.executeRequest(current, source: source, prepared: draft, before: before)
             }
         }
     }
@@ -649,36 +599,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func currentCandidate(_ t: ThreadState) -> ThreadState? {
         guard let current = threads.first(where: { sessionKey($0) == sessionKey(t) }),
               current.filePath == t.filePath, current.lastActivity == t.lastActivity,
+              current.parsedVersion == t.parsedVersion, deliveries[sessionKey(t)] == nil,
               !current.triggering, !isArchived(current) else { return nil }
         return current
     }
 
-    private func executeRequest(_ t: ThreadState, source: HandoffRequest) {
-        let strategy = source == .resume ? "resume" : (UserDefaults.standard.string(forKey: Prefs.handoffStrategy) ?? "summary")
-        let before = fileStat(t.filePath)
+    private func executeRequest(_ t: ThreadState, source: HandoffRequest, prepared: HandoffDraft, before: (Date, UInt64)) {
+        var reminder = Reminder.growth
+        var draft = prepared
         isPrompting = true
         let approved = source.approved {
-            let alert = NSAlert()
-            let action = strategy == "resume" ? "续接原会话" : "交接到新会话"
-            alert.messageText = "是否\(action)？"
-            let remaining = t.window > 0 ? "，窗口剩余 \(fmt(max(0, t.window - t.used))) tokens" : ""
-            alert.informativeText = "\(t.provider.displayName) · \(displayName(for: t))\n\(projectPath(t))\n累计 \(fmt(t.totalTokens)) tokens\(remaining)"
-            alert.addButton(withTitle: source == .threshold ? "稍后" : "取消").keyEquivalent = "\r"
-            alert.addButton(withTitle: action).keyEquivalent = ""
-            NSApp.activate(ignoringOtherApps: true)
-            return alert.runModal() == .alertSecondButtonReturn
+            HandoffDialog.present(t, title: displayName(for: t), source: source, draft: &draft, reminder: &reminder)
         }
+        let confirmed = draft
         isPrompting = false
-        guard let current = currentCandidate(t) else { return }
         guard approved else {
-            if source == .threshold { bumpSnooze(current) }
+            if source == .threshold {
+                let key = sessionKey(t)
+                let latest = threads.first(where: { sessionKey($0) == key }) ?? t
+                coordinator.postpone(key, session: latest, choice: reminder)
+            }
             return
         }
+        guard let current = currentCandidate(t) else { return }
         if source == .threshold {
             guard !UserDefaults.standard.bool(forKey: Prefs.paused),
                   current.lastEvent == "task_complete", !current.handoffDone, !current.createdThread,
                   thresholdReached(current), !monitor.isSubagentActive(parentId: current.threadId),
-                  before.0 != .distantPast, before == fileStat(current.filePath) else { return }
+                  current.isCurrent(), before.0 != .distantPast, before == fileStat(current.filePath) else { return }
             isPrompting = true
             DispatchQueue.global(qos: .utility).async {
                 let busy = self.isThreadBusy(current, now: Date())
@@ -688,16 +636,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           !UserDefaults.standard.bool(forKey: Prefs.paused),
                           latest.lastEvent == "task_complete", !latest.handoffDone, !latest.createdThread,
                           !self.monitor.isSubagentActive(parentId: latest.threadId),
-                          self.thresholdReached(latest), self.fileStat(latest.filePath) == before else {
+                          self.thresholdReached(latest), latest.isCurrent(), self.fileStat(latest.filePath) == before else {
                         self.busyUntil[self.sessionKey(current)] = Date().addingTimeInterval(10)
                         return
                     }
-                    self.performHandoff(for: latest, confirmedSource: before, strategy: strategy)
+                    self.performHandoff(for: latest, confirmedSource: before, draft: confirmed)
                 }
             }
             return
         }
-        performHandoff(for: current, confirmedSource: nil, strategy: strategy)
+        performHandoff(for: current, confirmedSource: nil, draft: confirmed)
     }
 
     @objc private func unarchiveSessionAction(_ sender: NSMenuItem) {
@@ -723,53 +671,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Handoff orchestration
 
-    private func performHandoff(for t: ThreadState, confirmedSource: (Date, UInt64)?, strategy: String) {
+    private func performHandoff(for t: ThreadState, confirmedSource: (Date, UInt64)?, draft: HandoffDraft) {
         guard !t.triggering else { return }
         t.triggering = true
         automaticSources[sessionKey(t)] = confirmedSource
-        let manual = confirmedSource == nil
-        let pct = pctValue(t)
-        let remaining = max(0, t.window - t.used)
-        let provider = t.provider
-        let threadId = t.threadId
-        let filePath = t.filePath
-        let generateSummary = UserDefaults.standard.bool(forKey: Prefs.generateSummary)
-
-        log("handoff start manual=\(manual) strategy=\(strategy) provider=\(provider.rawValue) id=\(threadId) usedPct=\(String(format: "%.1f", pct * 100)) remaining=\(remaining) window=\(t.window) totalTokens=\(t.totalTokens)")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            if strategy == "resume" {
-                self.performResumeHandoff(t)
+        coordinator.record(sessionKey(t), confirmedSource == nil ? "手动交接" : "已确认交接")
+        log("handoff start")
+        DispatchQueue.global(qos: .userInitiated).async {
+            if draft.resume {
+                self.performResumeHandoff(t, msg: draft.message)
                 return
             }
-            var summaryPath: String? = nil
-            if generateSummary {
-                summaryPath = self.writeHandoffSummary(t)
-                if let p = summaryPath { self.log("thread \(threadId): summary written \(p)") }
+            if let file = draft.file {
+                do { try Privacy.write(draft.message, to: file) }
+                catch {
+                    self.log("write summary failed")
+                    DispatchQueue.main.async {
+                        self.coordinator.record(self.sessionKey(t), "摘要未保存")
+                        self.lastHandoffNote = "摘要文件未保存，请检查目录权限。"
+                        self.notify(title: "Pass · 摘要未保存", body: "交接仍按预览内容发送。")
+                    }
+                }
             }
-            let msg = self.handoffPrompt(for: t, summaryPath: summaryPath)
-            switch provider {
-            case .codex:
-                self.performCodexHandoff(t, filePath: filePath, message: msg, summaryPath: summaryPath)
-            case .claude:
-                self.performClaudeHandoff(t, message: msg, summaryPath: summaryPath)
-            case .workbuddy:
-                self.performWorkBuddyHandoff(t, message: msg, summaryPath: summaryPath)
-            case .zcode:
-                self.finishClipboardFallback(t, message: msg, reason: "ZCode 暂不支持自动交接")
+            switch t.provider {
+            case .codex: self.performCodexHandoff(t, filePath: t.filePath, message: draft.message, direct: draft.direct)
+            case .claude: self.performClaudeHandoff(t, message: draft.message)
+            case .workbuddy: self.performWorkBuddyHandoff(t, message: draft.message)
+            case .zcode: self.finishClipboardFallback(t, message: draft.message, reason: "ZCode 暂不支持自动交接")
             }
         }
     }
-
-    // MARK: Resume strategy (continue the original session, no new session)
 
     private func resumeMessage(for t: ThreadState) -> String {
         "继续当前工作：上一轮上下文即将用尽，请先简要梳理已完成内容与剩余步骤（必要时自行压缩/整理上下文），然后接着做未完成的部分，不要重复已完成的工作。"
     }
 
-    private func performResumeHandoff(_ t: ThreadState) {
-        let msg = resumeMessage(for: t)
+    private func performResumeHandoff(_ t: ThreadState, msg: String) {
         switch t.provider {
         case .codex:
             performCodexResume(t, message: msg)
@@ -779,46 +716,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             performWorkBuddyResume(t, message: msg)
         case .zcode:
             finishClipboardFallback(t, message: msg, reason: "ZCode 暂不支持自动续接")
-        }
-    }
-
-    private func performCodexResume(_ t: ThreadState, message: String) {
-        let threadId = t.threadId
-        guard let codex = findCodexBinary() else {
-            finishClipboardFallback(t, message: message, reason: "未找到 codex 命令")
-            return
-        }
-        enqueue(t, codex: codex, target: threadId, file: t.filePath, message: message)
-    }
-
-    private func performClaudeResume(_ t: ThreadState, message: String) {
-        guard let claude = findClaudeBinary() else {
-            finishClipboardFallback(t, message: message, reason: "未找到 claude 命令")
-            return
-        }
-        let name = claudeSessionName(for: t)
-        guard maySend(t) else { return }
-        let res = runProcess(claude, ["--bg", "--resume", t.threadId, "--name", name, message], cwd: t.cwd, timeout: 45)
-        let combined = res.out + "\n" + res.err
-        log("claude --bg --resume rc=\(res.status) out=\(res.out.trimmingCharacters(in: .whitespacesAndNewlines)) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
-        if res.status == 0, combined.contains("backgrounded") || combined.contains("claude attach") {
-            let newId = parseBackgroundedId(res.out)
-            let shown = newId.isEmpty ? String(t.threadId.prefix(8)) : newId
-            finishHandoffSuccess(t, note: "已在后台以原上下文续接 Claude Code 会话（新 ID \(shown)，终端运行 claude attach \(shown) 可查看）")
-        } else {
-            finishClipboardFallback(t, message: message, reason: claudeFailureReason(combined))
-        }
-    }
-
-    private func performWorkBuddyResume(_ t: ThreadState, message: String) {
-        let url = "workbuddy-ai://chat/\(t.threadId)"
-        guard maySend(t) else { return }
-        let res = runProcess("/usr/bin/open", [url], timeout: 10)
-        log("workbuddy resume deeplink rc=\(res.status) url=\(url) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
-        if res.status == 0 {
-            finishPending(t, note: "已打开原 WorkBuddy 会话，直接输入继续即可（上下文接近上限时 WorkBuddy 会自动压缩）")
-        } else {
-            finishClipboardFallback(t, message: message, reason: "打开 WorkBuddy 原会话失败")
         }
     }
 
@@ -861,13 +758,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return "会话 \(String(t.threadId.prefix(8)))"
     }
 
-    private func newThreadName(for t: ThreadState) -> String {
-        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return "Pass 交接" }
-        let old = displayName(for: t)
-        return cleanDisplayLine("续 · " + old, max: 40)
+    func newThreadName(for t: ThreadState) -> String {
+        "Pass 交接 · " + HandoffCoordinator.token(t.threadId).prefix(6)
     }
 
-    private func handoffPrompt(for t: ThreadState, summaryPath: String?, forceNewThread: Bool = false) -> String {
+    private func makeDraft(_ t: ThreadState, resume: Bool) -> HandoffDraft {
+        if resume { return HandoffDraft(message: resumeMessage(for: t), resume: true) }
+        let forceNewThread = t.provider == .codex && UserDefaults.standard.string(forKey: Prefs.codexHandoffVia) == "appserver"
         let remaining = max(0, t.window - t.used)
         let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
         let share = UserDefaults.standard.bool(forKey: Privacy.history)
@@ -884,9 +781,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let proj = projectPath(t)
         msg = msg.replacingOccurrences(of: "{cwd}", with: proj)
         msg = msg.replacingOccurrences(of: "{project}", with: shortProjectName(proj))
-        let brief = handoffBrief(for: t, summaryPath: summaryPath)
+        let brief = HandoffDraft.summary(t, share: share) { gitSnapshot(cwd: proj) }
         if t.provider != .codex || forceNewThread {
-            if forceNewThread || msg.contains("codex-handoff") || msg.contains("新建一个任务/Thread") {
+            if msg.contains("codex-handoff") || msg.contains("新建一个任务/Thread") {
                 msg = "【续接「\(oldName)」】上一会话上下文剩余仅 \(String(format: "%.0f", remPct))%（窗口 \(t.window) tokens，剩余 \(remaining)）。下面是上一会话的交接摘要，已作为你继续工作的起点：请直接接着未完成的部分继续，不要重复已完成的工作。"
             }
             if !proj.isEmpty {
@@ -896,401 +793,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             msg += "\n\n附：上一会话交接摘要（新 Thread 请以此为起点继续，无需重复已完成的工作）：\n" + brief
         }
-        return msg
-    }
-
-    /// Compact structured summary injected directly into the new session (Zed "New From Summary" style).
-    private func handoffBrief(for t: ThreadState, summaryPath: String?) -> String {
-        let remaining = max(0, t.window - t.used)
-        let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
-        guard UserDefaults.standard.bool(forKey: Privacy.history) else {
-            return "历史对话和 Git 信息未附加。请向用户核实任务目标。"
-        }
-        let title = displayName(for: t)
-        let proj = projectPath(t)
-        var lines: [String] = []
-        lines.append("【会话交接摘要】")
-        lines.append("来源：\(t.provider.displayName) · \(title)（会话 ID \(t.threadId)）")
-        if !proj.isEmpty { lines.append("工作目录：\(proj)") }
-        lines.append(String(format: "上下文：窗口 %@ tokens，已用 %@，剩余 %@（%.1f%%）", fmt(t.window), fmt(t.used), fmt(remaining), remPct))
-        lines.append("")
-        lines.append("最近请求（按时间顺序，最多 3 条）：")
-        let realUsers = t.users.filter { !looksLikeHandoffText($0) }
-        if realUsers.isEmpty {
-            lines.append("（无新的用户请求，上一会话本身也是交接续接）")
-        } else {
-            for (i, u) in realUsers.suffix(3).enumerated() {
-                let oneLine = u.replacingOccurrences(of: "\n", with: " ")
-                lines.append("\(i + 1). \(String(oneLine.prefix(220)))")
-            }
-        }
-        lines.append("")
-        lines.append("最后进展（助手最后回复，截断）：")
-        var last = t.lastAssistant.trimmingCharacters(in: .whitespacesAndNewlines)
-        if last.count > 900 { last = String(last.prefix(900)) + "\n…（已截断）" }
-        lines.append(last.isEmpty ? "（无）" : last)
-        let git = gitSnapshot(cwd: proj).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !git.isEmpty {
-            lines.append("")
-            lines.append("git 状态：")
-            lines.append(String(git.prefix(400)))
-        }
-        if let p = summaryPath {
-            lines.append("")
-            lines.append("交接文档（完整摘要）：\(p)")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    // MARK: Codex auto handoff
-
-    private func performCodexHandoff(_ t: ThreadState, filePath: String, message: String, summaryPath: String?) {
-        let threadId = t.threadId
-        guard let codex = findCodexBinary() else {
-            finishClipboardFallback(t, message: message, reason: "未找到 codex 命令")
-            return
-        }
-        let via = UserDefaults.standard.string(forKey: Prefs.codexHandoffVia) ?? "appserver"
-        if via == "appserver" {
-            // A directly created new thread gets the Zed-style "continue from this summary" prompt
-            // (the old-thread template asking to create a thread would be wrong here).
-            let directMsg = handoffPrompt(for: t, summaryPath: summaryPath, forceNewThread: true)
-            if performCodexDirectHandoff(t, codex: codex, message: directMsg) { return }
-            log("codex direct handoff failed, falling back to queue")
-        }
-        enqueue(t, codex: codex, target: threadId, file: filePath, message: message)
-    }
-
-    // MARK: Codex direct new-thread handoff (via codex app-server JSON-RPC)
-
-    private final class LineStream {
-        let fh: FileHandle
-        var buf = Data()
-        init(_ fh: FileHandle) { self.fh = fh }
-
-        func nextLine(timeout: TimeInterval) -> String? {
-            let deadline = Date().addingTimeInterval(timeout)
-            while true {
-                if let idx = buf.firstIndex(of: 0x0A) {
-                    let line = buf.subdata(in: buf.startIndex..<idx)
-                    buf.removeSubrange(buf.startIndex...idx)
-                    return String(data: line, encoding: .utf8)
-                }
-                let remaining = deadline.timeIntervalSinceNow
-                if remaining <= 0 { return nil }
-                var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                let rc = poll(&pfd, 1, Int32(max(1, remaining * 1000)))
-                if rc < 0 { if errno == EINTR { continue }; return nil }
-                if rc == 0 { continue }
-                let chunk = fh.availableData
-                if chunk.isEmpty { return nil }
-                buf.append(chunk)
-            }
-        }
-    }
-
-    private func jsonLine(_ obj: [String: Any]) -> Data? {
-        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: []),
-              var str = String(data: d, encoding: .utf8) else { return nil }
-        str += "\n"
-        return str.data(using: .utf8)
-    }
-
-    /// Finds the Codex Desktop project id whose root path contains `cwd` (longest matching root wins).
-    private func codexProjectId(forCwd cwd: String) -> String? {
-        let db = monitor.codexHome.appendingPathComponent("state_5.sqlite").path
-        guard FileManager.default.fileExists(atPath: db) else { return nil }
-        let res = runProcess("/usr/bin/sqlite3", ["-readonly", db, "SELECT project_id, path FROM project_roots ORDER BY length(path) DESC;"], timeout: 3)
-        guard res.status == 0 else { return nil }
-        let norm = cwd.hasSuffix("/") ? cwd : cwd + "/"
-        for line in res.out.split(separator: "\n") {
-            let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { continue }
-            let pid = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            var root = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            if root.hasPrefix("file://") { root = String(root.dropFirst(7)) }
-            if !root.hasSuffix("/") { root += "/" }
-            if !pid.isEmpty, norm.hasPrefix(root) { return pid }
-        }
-        return nil
-    }
-
-    /// Creates a brand-new Codex thread through `codex app-server`, then hands it to Codex Desktop:
-    /// queues the handoff message (`codex queue`) and wakes the thread (`codex://threads/wake/<id>`),
-    /// so the Desktop's own app-server resumes it and runs the first turn.
-    /// This keeps the old thread's model out of the loop AND lets the Desktop UI attach immediately
-    /// (if Pass ran the turn itself it would hold the thread writer lock, blocking the Desktop's resume).
-    /// Returns false on any setup failure (caller then falls back to the legacy `codex queue` path).
-    private func performCodexDirectHandoff(_ t: ThreadState, codex: String, message: String) -> Bool {
-        let cwd = projectPath(t)
-        guard !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd) else {
-            log("codex direct: invalid cwd")
-            return false
-        }
-        let freshName = newThreadName(for: t)
-        guard let (newId, rollout) = createEmptyCodexThread(codex: codex, cwd: cwd, name: freshName) else {
-            log("codex direct: failed to create persisted thread")
-            return false
-        }
-        log("codex direct: created thread \(newId) cwd=\(cwd) name=\(freshName)")
-
-        // Hand the new thread to Codex Desktop: queue the message, then wake it via deep link.
-        enqueue(t, codex: codex, target: newId, file: rollout, message: message)
-        return true
-    }
-
-    private func codexRolloutPath(forThread id: String) -> String? {
-        let db = monitor.codexHome.appendingPathComponent("state_5.sqlite").path
-        guard FileManager.default.fileExists(atPath: db) else { return nil }
-        let res = runProcess("/usr/bin/sqlite3", ["-readonly", db, "SELECT rollout_path FROM threads WHERE id='\(id)' LIMIT 1;"], timeout: 3)
-        guard res.status == 0 else { return nil }
-        let p = res.out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return p.isEmpty ? nil : p
-    }
-
-    /// Creates an empty Codex thread via `codex app-server` and exits gracefully so the thread is
-    /// persisted (rollout + state DB row) without holding the thread writer lock. Returns the id and verified rollout path.
-    private func createEmptyCodexThread(codex: String, cwd: String, name: String) -> (String, String)? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: codex)
-        proc.arguments = ["app-server"]
-        proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        let inPipe = Pipe(), outPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch {
-            log("codex direct: spawn failed \(error)")
-            return nil
-        }
-        let reader = LineStream(outPipe.fileHandleForReading)
-        func write(_ obj: [String: Any]) -> Bool {
-            guard let d = jsonLine(obj) else { return false }
-            do { try inPipe.fileHandleForWriting.write(contentsOf: d); return true } catch { return false }
-        }
-        func cleanup(_ why: String) -> (String, String)? {
-            log("codex direct: \(why)")
-            proc.terminate()
-            return nil
-        }
-        // 1. initialize
-        guard write(["method": "initialize", "id": 1, "params": [
-            "clientInfo": ["name": "pass", "title": "Pass", "version": "1.0.0"],
-            "capabilities": ["experimentalApi": true, "requestAttestation": false],
-        ]]) else { return cleanup("write initialize failed") }
-        var gotInit = false
-        let initDeadline = Date().addingTimeInterval(12)
-        while proc.isRunning && Date() < initDeadline {
-            guard let line = reader.nextLine(timeout: 5) else { continue }
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-            if (obj["id"] as? Int) == 1 { gotInit = true; break }
-        }
-        guard gotInit else { return cleanup("initialize timeout") }
-
-        // Inherit the user's configured sandbox and approval policy.
-        var startParams: [String: Any] = ["cwd": cwd]
-        // Attach the new thread to the Codex project whose root contains this cwd, so it shows up under that project.
-        if let projectId = codexProjectId(forCwd: cwd) {
-            startParams["projectId"] = projectId
-            log("codex direct: using project \(projectId) for cwd=\(cwd)")
-        }
-        guard write(["method": "thread/start", "id": 2, "params": startParams]) else { return cleanup("write thread/start failed") }
-        var newId = ""
-        var responsePath = ""
-        let startDeadline = Date().addingTimeInterval(25)
-        while proc.isRunning && Date() < startDeadline {
-            guard let line = reader.nextLine(timeout: 5) else { continue }
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-            if (obj["id"] as? Int) == 2 {
-                if let result = obj["result"] as? [String: Any],
-                   let thread = result["thread"] as? [String: Any],
-                   let id = thread["id"] as? String {
-                    newId = id
-                    responsePath = thread["path"] as? String ?? ""
-                }
-                break
-            }
-        }
-        guard UUID(uuidString: newId) != nil else { return cleanup("thread/start failed") }
-
-        // 2b. Give the new thread a recognizable name (shown in Codex Desktop sidebar and Pass menu).
-        if !name.isEmpty {
-            _ = write(["method": "thread/name/set", "id": 3, "params": ["threadId": newId, "name": name]])
-            let nameDeadline = Date().addingTimeInterval(8)
-            while proc.isRunning && Date() < nameDeadline {
-                guard let line = reader.nextLine(timeout: 4) else { continue }
-                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-                if (obj["id"] as? Int) == 3 {
-                    if obj["error"] != nil { log("codex direct: thread/name/set error \(obj["error"] ?? "")") }
-                    break
-                }
-            }
-        }
-
-        // 3. Graceful exit flushes the thread to disk (rollout + state DB row) and releases the writer lock.
-        proc.terminate()
-        let exitDeadline = Date().addingTimeInterval(5)
-        while proc.isRunning && Date() < exitDeadline { usleep(50_000) }
-        if proc.isRunning {
-            log("codex direct: app-server did not exit after SIGTERM, killing")
-            kill(proc.processIdentifier, SIGKILL)
-        }
-        // 4. Wait for the rollout file to appear (codex queue needs a persisted rollout).
-        let persistDeadline = Date().addingTimeInterval(8)
-        while Date() < persistDeadline {
-            if let p = codexRolloutPath(forThread: newId) ?? (responsePath.isEmpty ? nil : responsePath),
-               FileManager.default.fileExists(atPath: p),
-               let attrs = try? FileManager.default.attributesOfItem(atPath: p),
-               let size = attrs[.size] as? NSNumber, size.intValue > 0 {
-                return (newId, p)
-            }
-            usleep(150_000)
-        }
-        log("codex direct: thread \(newId) rollout not persisted in time")
-        return nil
-    }
-
-    // MARK: Claude Code auto handoff
-
-    private func findClaudeBinary() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-            home + "/.local/bin/claude",
-            home + "/.claude/local/claude",
-        ]
-        for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-            return c
-        }
-        return nil
-    }
-
-    private func performClaudeHandoff(_ t: ThreadState, message: String, summaryPath: String?) {
-        guard let claude = findClaudeBinary() else {
-            finishClipboardFallback(t, message: message, reason: "未找到 claude 命令")
-            return
-        }
-        let name = claudeSessionName(for: t)
-        guard maySend(t) else { return }
-        let res = runProcess(claude, ["--bg", "--name", name, message], cwd: t.cwd, timeout: 45)
-        let combined = res.out + "\n" + res.err
-        log("claude --bg rc=\(res.status) out=\(res.out.trimmingCharacters(in: .whitespacesAndNewlines)) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
-        if res.status == 0, combined.contains("backgrounded") || combined.contains("claude attach") {
-            let newId = parseBackgroundedId(res.out)
-            let note: String
-            if newId.isEmpty {
-                note = "已在后台新建 Claude Code 会话继续工作"
-            } else {
-                note = "已在后台新建 Claude Code 会话 \(newId) 继续工作（终端运行 claude attach \(newId) 可查看）"
-            }
-            finishHandoffSuccess(t, note: note)
-        } else {
-            let reason = claudeFailureReason(combined)
-            finishClipboardFallback(t, message: message, reason: reason)
-        }
-    }
-
-    private func claudeSessionName(for t: ThreadState) -> String {
-        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return "Pass 交接" }
-        let title = monitor.title(for: t.threadId)
-        let base = title.isEmpty ? String(t.threadId.prefix(8)) : title
-        let short = String(base.prefix(24))
-        return "Pass 交接 · \(short)"
-    }
-
-    private func parseBackgroundedId(_ out: String) -> String {
-        // "backgrounded · 2e1505da · pass-selftest"
-        for line in out.split(separator: "\n") {
-            if let r = line.range(of: "backgrounded") {
-                let rest = line[r.upperBound...]
-                let parts = rest.split(whereSeparator: { $0 == "·" || $0 == " " }).map(String.init)
-                if let id = parts.first(where: { !$0.isEmpty }) {
-                    return id
-                }
-            }
-        }
-        return ""
-    }
-
-    private func claudeFailureReason(_ combined: String) -> String {
-        let low = combined.lowercased()
-        if low.contains("workspace not trusted") { return "Claude 工作区未信任（先在终端运行一次 claude 并接受信任提示）" }
-        if low.contains("authentication required") || low.contains("please use /login") { return "Claude Code 未登录" }
-        if low.contains("timeout") { return "启动 claude 超时" }
-        if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "claude 没有返回结果" }
-        let first = combined.split(separator: "\n").first.map(String.init) ?? ""
-        return "claude 自动交接失败：\(String(first.prefix(120)))"
-    }
-
-    // MARK: WorkBuddy auto handoff
-
-    private func performWorkBuddyHandoff(_ t: ThreadState, message: String, summaryPath: String?) {
-        let url = workbuddyTaskURL(message: message, cwd: t.cwd)
-        guard maySend(t) else { return }
-        let res = runProcess("/usr/bin/open", [url], timeout: 10)
-        log("workbuddy deeplink rc=\(res.status) urlLen=\(url.count) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
-        if res.status == 0 {
-            finishPending(t, note: "已在 WorkBuddy 新会话中填入交接指令，切到 WorkBuddy 按回车发送即可")
-        } else {
-            finishClipboardFallback(t, message: message, reason: "打开 WorkBuddy 深链失败")
-        }
-    }
-
-    private func workbuddyTaskURL(message: String, cwd: String) -> String {
-        func enc(_ s: String) -> String {
-            var allowed = CharacterSet.alphanumerics
-            allowed.insert(charactersIn: "-._~")
-            return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
-        }
-        let prompt = String(message.prefix(8000))
-        var url = "workbuddy-ai://task?action=start&prompt=\(enc(prompt))"
-        if !cwd.isEmpty {
-            url += "&cwd=\(enc(cwd))"
-        }
-        return url
+        let file = share && UserDefaults.standard.bool(forKey: Prefs.generateSummary)
+            ? HandoffDraft.destination(cwd: proj, project: UserDefaults.standard.bool(forKey: Privacy.project)) : nil
+        return HandoffDraft(message: msg, file: file, direct: forceNewThread)
     }
 
     // MARK: Handoff completion
 
-    private func finishPending(_ t: ThreadState, note: String) {
+    func finishPending(_ t: ThreadState, note: String) {
         DispatchQueue.main.async {
             t.triggering = false
             self.bumpSnooze(t)
+            self.coordinator.record(self.sessionKey(t), "等待手动发送")
             self.lastHandoffNote = note
             self.notify(title: "Pass · 待确认", body: note)
             self.refreshUI()
         }
     }
 
-    private func finishHandoffSuccess(_ t: ThreadState, note: String) {
+    func finishHandoffSuccess(_ t: ThreadState, note: String) {
         DispatchQueue.main.async {
+            self.coordinator.record(self.sessionKey(t), "任务已启动")
             t.triggeredAt = Date()
             t.snoozeUntilPct = 2.0
             t.handoffDone = true
             t.triggering = false
             self.lastHandoffNote = note
             self.log("handoff success provider=\(t.provider.rawValue) id=\(t.threadId): \(note)")
-            self.notify(title: "Pass · \(t.provider.displayName) 已自动交接", body: note)
+            self.notify(title: "Pass · \(t.provider.displayName) 任务已启动", body: "已收到启动回执，请在客户端查看进度。")
             self.refreshUI()
         }
     }
 
-    private func finishClipboardFallback(_ t: ThreadState, message: String, reason: String) {
+    func finishClipboardFallback(_ t: ThreadState, message: String, reason: String) {
         DispatchQueue.main.async {
+            self.coordinator.record(self.sessionKey(t), "未发送，可手动复制")
             self.fallbackMessage = message
             t.triggering = false
             self.bumpSnooze(t)
             let note = "\(reason)。可在菜单中手动复制交接指令。"
             self.lastHandoffNote = note
             self.log("handoff fallback provider=\(t.provider.rawValue) id=\(t.threadId): \(reason)")
-            self.notify(title: "Pass · \(t.provider.displayName) 交接未发送", body: note)
+            self.notify(title: "Pass · \(t.provider.displayName) 交接未发送", body: "请从菜单查看详情。")
             self.refreshUI()
         }
     }
 
     private func postpone(_ t: ThreadState, reason: String) {
         bumpSnooze(t)
+        coordinator.record(sessionKey(t), "未启动")
         t.triggering = false
         lastHandoffNote = reason
         log("handoff postponed provider=\(t.provider.rawValue) id=\(t.threadId): \(reason)")
@@ -1300,21 +851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Process helpers
 
-    private func findCodexBinary() -> String? {
-        let candidates = [
-            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/codex").path,
-        ]
-        for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-            return c
-        }
-        return nil
-    }
-
-    private func runProcess(_ path: String, _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30) -> (status: Int32, out: String, err: String) {
+    func runProcess(_ path: String, _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30) -> (status: Int32, out: String, err: String) {
         ProcessRunner.run(path, args, cwd: cwd, timeout: timeout)
     }
 
@@ -1328,13 +865,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Called on a worker after slow preparation (Git snapshot or thread creation).
-    private func maySend(_ t: ThreadState) -> Bool {
+    func maySend(_ t: ThreadState) -> Bool {
         guard let original = DispatchQueue.main.sync(execute: { automaticSources[sessionKey(t)] }) else { return true }
         guard !isThreadBusy(t, now: Date()), !monitor.isSubagentActive(parentId: t.threadId),
               !UserDefaults.standard.bool(forKey: Prefs.paused), original.0 != .distantPast,
-              fileStat(t.filePath) == original else {
+              t.isCurrent(), fileStat(t.filePath) == original else {
             DispatchQueue.main.async {
                 t.triggering = false
+                self.coordinator.record(self.sessionKey(t), "源会话变化，取消发送")
                 self.lastHandoffNote = "源会话状态已变化，本次交接已取消。"
                 self.notify(title: "Pass · 交接已取消", body: self.lastHandoffNote)
             }
@@ -1343,15 +881,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func enqueue(_ t: ThreadState, codex: String, target: String, file: String, message: String) {
-        let stat = fileStat(file)
-        guard stat.0 != .distantPast else {
+    func enqueue(_ t: ThreadState, codex: String, target: String, file: String, message: String) {
+        guard let entry = try? PendingDelivery.prepare(file: file, message: message) else {
             finishPending(t, note: "无法读取目标日志，未发送交接指令。")
             return
         }
         guard maySend(t) else { return }
         let key = sessionKey(t)
-        let entry = PendingDelivery(file: file, offset: stat.1, message: message)
         // Record the attempt before invoking the CLI, including across app restarts.
         DispatchQueue.main.sync { deliveries[key] = entry }
         let result = runProcess(codex, ["queue", "--thread", target, "--message", message], cwd: projectPath(t), timeout: 25)
@@ -1369,6 +905,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.postpone(t, reason: "Codex 入队失败，请检查客户端后重试。")
                 return
             }
+            self.coordinator.record(key, DeliveryPhase.waiting.label)
             self.lastHandoffNote = "正在等待 Codex 收到交接指令，已阻止重复发送。"
             self.nextCheck = .distantPast
             self.checkDeliveries()
@@ -1379,26 +916,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !deliveries.isEmpty, nextCheck <= Date() else { return }
         nextCheck = Date().addingTimeInterval(5)
         for (key, entry) in deliveries {
-            guard !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
+            guard entry.phase != .failed, !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
                   checking.insert(key).inserted else { continue }
             DispatchQueue.global(qos: .utility).async {
                 var updated = entry
-                let received = updated.check()
+                let phase = updated.poll()
                 let result = updated
                 DispatchQueue.main.async {
                     self.checking.remove(key)
                     guard self.deliveries[key]?.id == entry.id else { return }
-                    if received {
+                    if phase == .started {
                         self.deliveries.removeValue(forKey: key)
                         guard let current = self.threads.first(where: { self.sessionKey($0) == key }) else {
-                            self.lastHandoffNote = "Codex 已收到交接指令。"
-                            self.notify(title: "Pass · 已投递", body: self.lastHandoffNote)
+                            self.coordinator.record(key, phase.label)
+                            self.lastHandoffNote = "Codex 任务已启动。"
+                            self.notify(title: "Pass · 任务已启动", body: self.lastHandoffNote)
                             return
                         }
                         current.triggering = true
-                        self.finishHandoffSuccess(current, note: "Codex 已收到「\(self.displayName(for: current))」的交接指令。")
-                    } else if !received && result.offset != entry.offset {
+                        self.finishHandoffSuccess(current, note: "Codex 已启动接续任务。")
+                    } else if result != entry {
                         self.deliveries[key] = result
+                        if entry.phase != phase {
+                            self.coordinator.record(key, phase.label)
+                            self.lastHandoffNote = phase.label
+                            if phase == .uncertain || phase == .failed {
+                                self.notify(title: "Pass · 请核对 Codex", body: phase.label)
+                            }
+                        }
                     }
                 }
             }
@@ -1418,78 +963,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "解除")
         guard alert.runModal() == .alertSecondButtonReturn, deliveries[key]?.id == entry.id else { return }
         deliveries.removeValue(forKey: key)
+        coordinator.record(key, "手动解除防重")
+        if let t = threads.first(where: { sessionKey($0) == key }) { bumpSnooze(t) }
         lastHandoffNote = "已解除防重复发送，未重发指令。"
     }
 
     // MARK: - Summary
-
-    private func writeHandoffSummary(_ t: ThreadState) -> String? {
-        let cwd = projectPath(t)
-        let project = UserDefaults.standard.bool(forKey: Privacy.project)
-        let dir = project && cwd.hasPrefix("/") && cwd != "/" && cwd != NSHomeDirectory()
-            ? URL(fileURLWithPath: cwd).appendingPathComponent(".omo/handoffs")
-            : Privacy.root.appendingPathComponent("handoffs")
-        let url = dir.appendingPathComponent("handoff-\(UUID().uuidString).md")
-        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return nil }
-
-        let dfLong = DateFormatter()
-        dfLong.locale = Locale(identifier: "en_US_POSIX")
-        dfLong.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let pct = pctValue(t) * 100
-        let remaining = max(0, t.window - t.used)
-
-        var lines: [String] = []
-        lines.append("# 会话交接摘要（自动生成）")
-        lines.append("")
-        lines.append("- 生成时间：\(dfLong.string(from: Date()))")
-        lines.append("- 来源：\(t.provider.displayName)")
-        lines.append("- 会话 ID：`\(t.threadId)`")
-        lines.append("- 工作目录：`\(t.cwd)`")
-        lines.append("- 模型：`\(t.model)`")
-        lines.append(String(format: "- 上下文窗口：%d / 已用 %d（%.1f%%）", t.window, t.used, pct))
-        lines.append("- 剩余窗口：\(remaining) tokens")
-        lines.append(String(format: "- 累计 tokens：%d", t.totalTokens))
-        lines.append("- 模型请求次数：\(t.requests)")
-        lines.append("- 自动压缩次数：\(t.compactions)")
-        lines.append("- 会话记录：`\(t.filePath)`")
-        lines.append("")
-        lines.append("## 最近用户指令（最多 5 条，按时间顺序）")
-        lines.append("")
-        if t.users.isEmpty {
-            lines.append("（未从会话记录中解析到用户消息）")
-        } else {
-            for (i, msg) in t.users.enumerated() {
-                lines.append("\(i + 1). \(msg.replacingOccurrences(of: "\n", with: " "))")
-            }
-        }
-        lines.append("")
-        lines.append("## 最后助手回复（截断）")
-        lines.append("")
-        var last = t.lastAssistant.trimmingCharacters(in: .whitespacesAndNewlines)
-        if last.count > 1500 {
-            last = String(last.prefix(1500)) + "\n…（已截断）"
-        }
-        lines.append(last.isEmpty ? "（无）" : last)
-        lines.append("")
-        lines.append("## git 状态快照")
-        lines.append("")
-        lines.append("```text")
-        let snap = gitSnapshot(cwd: cwd)
-        lines.append(snap.isEmpty ? "（非 git 仓库或无法读取）" : snap)
-        lines.append("```")
-        lines.append("")
-        lines.append("## 新会话开场提示")
-        lines.append("")
-        lines.append("> 先读取当前生效指令与交接上下文，核对 git 状态，不要重复已完成的部分，按剩余计划推进。")
-        lines.append("")
-        do {
-            try Privacy.write(lines.joined(separator: "\n"), to: url)
-            return url.path
-        } catch {
-            log("write summary failed: \(error)")
-            return nil
-        }
-    }
 
     private func gitSnapshot(cwd: String) -> String {
         guard !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd) else { return "" }
@@ -1554,7 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Settings window
 
     @objc private func openSettings() {
-        if let w = settingsWindow {
+        if let w = settingsWindow, w.isVisible {
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -1810,6 +1289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(historyCheck?.state == .on, forKey: Privacy.history)
         UserDefaults.standard.set(projectCheck?.state == .on, forKey: Privacy.project)
         UserDefaults.standard.set([7,30,90,0][retentionPopup?.indexOfSelectedItem ?? 1], forKey: Privacy.retention)
+        fallbackMessage = nil
         let wantLogin = loginCheck?.state == .on
         if wantLogin != loginItemEnabled() {
             do {
@@ -1833,6 +1313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func resetSettings() {
+        TriggerRules.reset()
         UserDefaults.standard.set("totalTokens", forKey: Prefs.triggerMode)
         UserDefaults.standard.set(12.0, forKey: Prefs.remainingPctThreshold)
         UserDefaults.standard.set(30000, forKey: Prefs.remainingThreshold)
@@ -1918,7 +1399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return f.string(from: d)
     }
 
-    private func log(_ msg: String) {
+    func log(_ msg: String) {
         logLock.lock()
         defer { logLock.unlock() }
         try? Privacy.appendLog(msg)
