@@ -8,6 +8,7 @@ struct DashboardView: View {
     @State private var tab = DashboardTab.recent
     @State private var query = ""
     @State private var remainingFirst = false
+    @State private var folded = Set<String>()
     @State private var expanded: String?
     @State private var initialSelection = true
     @State private var inspected: DashboardRow?
@@ -41,7 +42,6 @@ struct DashboardView: View {
                     if !model.notice.isEmpty || model.releasePage != nil { notice }
                     if section == .history { history }
                     else { tabs; library(groups) }
-                    footer
                 }
                 .background(dark ? Color(rgb: 0x202126) : Color.white)
             }
@@ -79,6 +79,7 @@ struct DashboardView: View {
 
     private func reveal(_ id: String) {
         navigate(.all)
+        if let row = model.rows.first(where: { $0.id == id }) { folded.remove(row.project) }
         expanded = id
         jump = id
     }
@@ -113,13 +114,16 @@ struct DashboardView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 11) {
-                Image(systemName: "paperplane.fill").font(.system(size: 17))
-                    .foregroundColor(.white).frame(width: 31, height: 31)
-                    .background(Color(rgb: 0x286cf4), in: RoundedRectangle(cornerRadius: 9))
-                Text("Pass").font(.system(size: 22, weight: .bold))
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().frame(width: 38, height: 38)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pass").font(.system(size: 20, weight: .bold))
+                    monitoring
+                }
                 Spacer()
                 sidebarToggle
-            }.padding(.leading, 10).padding(.trailing, 4).padding(.top, 57).padding(.bottom, 27)
+            }.padding(.leading, 10).padding(.trailing, 4).padding(.top, 47).padding(.bottom, 26)
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 5) {
                     navigation(.all, "tray.full", model.rows.count)
@@ -127,11 +131,15 @@ struct DashboardView: View {
                     navigation(.attention, "exclamationmark.circle", model.rows.filter(\.needsAttention).count)
                     navigation(.history, "clock.arrow.circlepath")
                     Text(tr("Platforms", "平台")).font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(muted).padding(.leading, 14).padding(.top, 33).padding(.bottom, 9)
+                        .foregroundColor(muted).padding(.leading, 14).padding(.top, 23).padding(.bottom, 6)
                     ForEach(providers, id: \.self) { name in
                         navigation(.provider(name), "", model.rows.filter { $0.provider == name }.count)
                     }
                 }
+            }
+            ViewThatFits(in: .vertical) {
+                today
+                EmptyView()
             }
             HStack {
                 Button { model.send(.settings) } label: {
@@ -145,7 +153,7 @@ struct DashboardView: View {
                 } label: { Image(systemName: "ellipsis") }
                     .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
                     .help(tr("More", "更多"))
-            }.font(.system(size: 14)).padding(.horizontal, 14).padding(.vertical, 22)
+            }.font(.system(size: 14)).padding(.horizontal, 14).padding(.vertical, 18)
         }
         .padding(.horizontal, 13)
         .background {
@@ -173,7 +181,7 @@ struct DashboardView: View {
                     Image(systemName: symbol).font(.system(size: 16)).frame(width: 23)
                         .foregroundColor(active ? blue : muted)
                 }
-                Text(name).lineLimit(1).minimumScaleFactor(0.86).font(.system(size: 14, weight: active ? .semibold : .medium))
+                Text(name).lineLimit(1).minimumScaleFactor(0.86).font(.system(size: 14, weight: active ? .semibold : .regular))
                 Spacer(minLength: 2)
                 if let count {
                     Text(model.disabled.contains(name) ? "—" : String(count))
@@ -181,17 +189,43 @@ struct DashboardView: View {
                 }
             }
             .padding(.horizontal, 12).frame(height: 36)
-            .foregroundColor(active ? blue : ink)
-            .background(active ? blue.opacity(dark ? 0.19 : 0.105) : .clear,
+            .foregroundColor(active && dark ? Color.white : ink)
+            .background(active ? Color.primary.opacity(dark ? 0.12 : 0.065) : .clear,
                         in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
         }.modifier(HoverWash()).accessibilityAddTraits(active ? .isSelected : [])
     }
 
+    private var today: some View {
+        let tokens = model.days.last.flatMap { Calendar.current.isDateInToday($0.day) ? $0.tokens : nil } ?? 0
+        let high = max(1, model.days.map(\.tokens).max() ?? 0)
+        return Button { navigate(.history) } label: {
+            HStack(alignment: .bottom, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(tr("Today", "今日新增")).font(.caption).foregroundColor(muted)
+                    Text(tokens.formatted(.number.notation(.compactName).locale(Locale(identifier: "en_US"))))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        + Text(" tokens").font(.caption).foregroundColor(muted)
+                }
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(model.days.indices, id: \.self) { i in
+                        Capsule().fill(blue.opacity(i == model.days.count - 1 ? 1 : 0.32))
+                            .frame(width: 5, height: max(2, 30 * Double(model.days[i].tokens) / Double(high)))
+                            .opacity(model.days[i].tokens == 0 ? 0.25 : 1)
+                    }
+                }
+            }.padding(12).contentShape(Rectangle())
+        }
+        .modifier(HoverWash())
+        .help(tr("Seven-day usage", "近七日用量") + " · " + tokens.formatted() + " tokens " + tr("today", "（今日）"))
+        .overlay(alignment: .bottom) { Color.primary.opacity(0.09).frame(height: 1).padding(.horizontal, 10) }
+    }
+
     private var heading: some View {
         HStack(spacing: 20) {
             if collapsed { sidebarToggle }
-            Text(title(section)).font(.system(size: 27, weight: .bold)).lineLimit(1)
+            Text(title(section)).font(.system(size: 25, weight: .bold)).lineLimit(1).minimumScaleFactor(0.8)
             Spacer(minLength: 0)
             if section == .history {
                 Button(tr("Clear History", "清空历史")) { model.send(.clearHistory) }.foregroundColor(blue)
@@ -201,32 +235,40 @@ struct DashboardView: View {
                     TextField(tr("Search sessions", "搜索会话"), text: $query)
                         .textFieldStyle(.plain).focused($searching).foregroundColor(ink)
                     if query.isEmpty {
-                        Button("⌘ F") { searching = true }.font(.caption)
+                        Button("⌘F") { searching = true }.font(.caption)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
                     } else {
                         Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .accessibilityLabel(tr("Clear search", "清空搜索"))
                     }
                 }
-                .padding(.horizontal, 12).frame(width: 211, height: 36)
+                .padding(.horizontal, 12).frame(width: 220, height: 33)
                 .foregroundColor(muted).background(dark ? .white.opacity(0.07) : Color(rgb: 0xf5f6f8), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(searching ? blue : .clear))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(searching ? blue.opacity(0.5) : Color.primary.opacity(0.05)))
                 Menu {
-                    Button(tr("Completed sessions", "已完成会话")) { tab = .completed }
+                    Button(tr("Expand all projects", "展开全部项目")) { folded.removeAll() }
+                    Button(tr("Collapse all projects", "折叠全部项目")) {
+                        folded = Set(model.rows.map(\.project))
+                        expanded = nil
+                        query = ""
+                    }.disabled(!query.isEmpty)
+                    Divider()
                     Button(tr("Refresh", "刷新")) { model.send(.refresh) }
                     Button(tr("Platform settings", "平台设置")) { model.send(.settings) }
                 } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 17)) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .help(tr("Filters and settings", "筛选和设置"))
+                    .tint(muted).help(tr("View options", "显示选项"))
             }
         }.padding(.horizontal, 40).padding(.top, 41).frame(height: 77)
     }
 
     private var tabs: some View {
-        HStack(spacing: 25) {
+        HStack(spacing: 21) {
             tabButton(.recent, tr("Recent", "最近活跃"))
             tabButton(.pinned, tr("Pinned", "已置顶"))
             tabButton(.ignored, tr("Ignored", "已忽略"))
-            if tab == .completed { tabButton(.completed, tr("Completed", "已完成")) }
+            tabButton(.completed, tr("Completed", "已完成"))
             Spacer(minLength: 0)
             Menu {
                 Picker(tr("Sort", "排序"), selection: $remainingFirst) {
@@ -234,15 +276,16 @@ struct DashboardView: View {
                     Text(tr("Least remaining", "按剩余比例")).tag(true)
                 }
             } label: {
-                Text(remainingFirst ? tr("Least remaining", "按剩余比例") : tr("Last activity", "按活跃时间"))
-            }.menuStyle(.borderlessButton).fixedSize().foregroundColor(muted)
+                Label(remainingFirst ? tr("Remaining", "按剩余比例") : tr("Activity", "按活跃时间"), systemImage: "arrow.up.arrow.down")
+                    .font(.system(size: 12))
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(muted)
         }.frame(height: 47).background(alignment: .bottom) { line.frame(height: 1) }
-            .padding(.horizontal, 40).padding(.top, 18)
+            .padding(.horizontal, 40).padding(.top, 10)
     }
 
     private func tabButton(_ value: DashboardTab, _ name: String) -> some View {
         Button { tab = value; expanded = nil } label: {
-            Text(name).font(.system(size: 14, weight: tab == value ? .semibold : .regular))
+            Text(name).font(.system(size: 14, weight: tab == value ? .semibold : .regular)).lineLimit(1).minimumScaleFactor(0.85)
                 .foregroundColor(tab == value ? blue : muted)
                 .frame(height: 47).overlay(alignment: .bottom) { if tab == value { blue.frame(height: 2) } }
         }
@@ -257,12 +300,30 @@ struct DashboardView: View {
                     ForEach(groups) { group in
                         let name = projectName(group.id)
                         let duplicate = (occurrences[name]?.count ?? 0) > 1
-                        Label(duplicate ? group.id : name, systemImage: "folder")
-                            .font(.system(size: 14, weight: .semibold)).foregroundColor(muted)
-                            .lineLimit(1).truncationMode(.middle).help(group.id)
-                            .padding(.horizontal, 16).frame(height: 49)
-                        ForEach(group.rows) { row in
-                            session(row).id(row.id)
+                        let closed = query.isEmpty && folded.contains(group.id)
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                                if closed { folded.remove(group.id) }
+                                else { folded.insert(group.id) }
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: closed ? "folder.fill" : "folder")
+                                Text(duplicate ? group.id : name).lineLimit(1).truncationMode(.middle)
+                                Text(String(group.rows.count)).font(.caption.monospacedDigit())
+                                    .foregroundColor(muted.opacity(0.85))
+                                if query.isEmpty {
+                                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                                        .rotationEffect(.degrees(closed ? 0 : 90))
+                                }
+                            }.font(.system(size: 13, weight: .medium)).foregroundColor(muted)
+                                .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
+                        }.disabled(!query.isEmpty).modifier(HoverWash(radius: 7))
+                            .help(group.id).padding(.leading, 7).padding(.vertical, 10)
+                        if !closed {
+                            ForEach(group.rows) { row in
+                                session(row).id(row.id)
+                            }
                         }
                     }
                 }.padding(.horizontal, 26).padding(.bottom, 12)
@@ -315,10 +376,10 @@ struct DashboardView: View {
                 if !open { jump = row.id }
             } label: {
                 HStack(spacing: 14) {
-                    providerIcon(row.provider, size: 35)
+                    providerIcon(row.provider, size: 34)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
-                            Text(sessionTitle(row)).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                            Text(sessionTitle(row)).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                             if row.favorite { Image(systemName: "star.fill").foregroundColor(Color(rgb: 0xecaa34)) }
                             if row.pinned { Image(systemName: "pin.fill").foregroundColor(blue) }
                             if row.ignored { Image(systemName: "eye.slash").foregroundColor(muted) }
@@ -335,8 +396,8 @@ struct DashboardView: View {
                         }.font(.system(size: 12)).foregroundColor(muted).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    meter(row)
-                    Image(systemName: open ? "chevron.up" : "chevron.down")
+                    meter(row).layoutPriority(1)
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(open ? 180 : 0))
                         .font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
                 }
                 .padding(.horizontal, 19).frame(height: 70).contentShape(Rectangle())
@@ -351,8 +412,14 @@ struct DashboardView: View {
             }
             if open { details(row) }
         }
-        .background(open ? (dark ? Color(rgb: 0x262f41) : Color(rgb: 0xf4f8ff)) : .clear,
-                    in: RoundedRectangle(cornerRadius: 15))
+        .background {
+            if open {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(LinearGradient(colors: [blue.opacity(dark ? 0.115 : 0.068), blue.opacity(dark ? 0.055 : 0.026)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(blue.opacity(0.14)))
+            }
+        }
         .overlay(alignment: .bottom) {
             if !open { line.frame(height: 1).padding(.leading, 68).padding(.trailing, 14) }
         }
@@ -385,7 +452,7 @@ struct DashboardView: View {
     }
 
     private func details(_ row: DashboardRow) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 15) {
             if isAntigravity(row) {
                 HStack {
                     if let steps = row.stepCount { metric(tr("Steps","会话步骤"), steps) }
@@ -395,7 +462,9 @@ struct DashboardView: View {
             } else {
                 GeometryReader { space in
                     HStack(spacing: 22) {
-                        sparkline(row).frame(width: space.size.width * 0.47)
+                        SessionTrend(row: row, english: model.english, blue: blue, muted: muted)
+                            .id(row.id)
+                            .frame(width: space.size.width * 0.47)
                         Rectangle().fill(line).frame(width: 1)
                         if row.window > 0 {
                             metric(tr("Remaining","剩余上下文"), max(0,row.window - row.used))
@@ -407,24 +476,27 @@ struct DashboardView: View {
                     }
                 }.frame(height: 76)
             }
+            line.frame(height: 1)
             HStack(spacing: 10) {
-                if row.samples.count >= 2, let start = row.samples.first, let end = row.samples.last {
-                    Text(duration(end.date.timeIntervalSince(start.date))).font(.caption).foregroundColor(muted)
-                }
+                Button { inspected = row } label: {
+                    Label(tr("Details","会话详情"), systemImage: "chart.xyaxis.line")
+                        .font(.system(size: 13, weight: .medium)).padding(.horizontal, 7).frame(height: 30)
+                }.modifier(HoverWash(radius: 7)).foregroundColor(muted)
                 Menu {
                     actions(row)
                     Divider()
                     Button(tr("Session details","会话详情")) { inspected = row }
-                } label: { Image(systemName: "ellipsis.circle") }
+                } label: { Image(systemName: "ellipsis").frame(width: 26, height: 26) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help(tr("Session actions","会话操作"))
+                .tint(muted).help(tr("Session actions","会话操作"))
                 Spacer(minLength: 0)
                 if row.busy { ProgressView().controlSize(.small) }
                 if !isAntigravity(row) {
                     Button { sendSessionAction(.resume, id: row.id) } label: {
                         Text(tr("Resume", "续接")).frame(width: 78, height: 33)
-                            .background(dark ? .white.opacity(0.1) : Color(rgb: 0xe5ecf7), in: RoundedRectangle(cornerRadius: 9))
-                    }.disabled(row.busy)
+                            .background(dark ? .white.opacity(0.1) : Color.white, in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.12)))
+                    }.buttonStyle(PressFeedback()).disabled(row.busy)
                 }
                 Button { sendSessionAction(.immediate, id: row.id) } label: {
                     Label(isAntigravity(row) ? tr("Copy instructions","复制交接指令") : tr("Handoff now","立即交接"),
@@ -432,55 +504,39 @@ struct DashboardView: View {
                         .font(.system(size: 13, weight: .medium)).foregroundColor(.white)
                         .padding(.horizontal, 15).frame(height: 33)
                         .background(Color(rgb: 0x286cf4), in: RoundedRectangle(cornerRadius: 9))
-                }.disabled(row.busy)
+                }.buttonStyle(PressFeedback()).disabled(row.busy)
             }
-        }.padding(.leading, 68).padding(.trailing, 29).padding(.top, 6).padding(.bottom, 21)
-    }
-
-    private func duration(_ seconds: Double) -> String {
-        let minutes = max(1, Int(seconds / 60))
-        return minutes < 60 ? tr("Last \(minutes) min", "近 \(minutes) 分钟") : tr("Last \(minutes/60) h", "近 \(minutes/60) 小时")
-    }
-
-    @ViewBuilder private func sparkline(_ row: DashboardRow) -> some View {
-        if row.samples.count > 1 {
-            Chart(row.samples) { point in
-                AreaMark(x: .value("Time", point.date), y: .value("Tokens", point.used))
-                    .foregroundStyle(LinearGradient(colors: [blue.opacity(0.18),blue.opacity(0)], startPoint: .top, endPoint: .bottom))
-                LineMark(x: .value("Time", point.date), y: .value("Tokens", point.used))
-                    .foregroundStyle(blue).lineStyle(StrokeStyle(lineWidth: 2.4, lineJoin: .round))
-                if point.date == row.samples.last?.date {
-                    PointMark(x: .value("Time",point.date), y: .value("Tokens",point.used)).foregroundStyle(blue).symbolSize(48)
-                }
-            }.chartXAxis(.hidden).chartYAxis(.hidden).padding(.vertical, 5)
-                .frame(minWidth: 150,idealWidth: 360,maxWidth: 380)
-                .accessibilityLabel(tr("Context usage", "上下文用量"))
-        } else {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(row.status).font(.headline)
-                Text(tr("Usage changes will appear here.", "用量变化后显示趋势")).foregroundColor(muted)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
+        }.padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 15)
     }
 
     private func metric(_ name: String, _ number: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(name).font(.system(size: 13)).foregroundColor(muted)
-            Text(number.formatted()).font(.system(size: 24, weight: .semibold)).minimumScaleFactor(0.55)
+            Text(number.formatted()).font(.system(size: 23, weight: .semibold, design: .rounded)).minimumScaleFactor(0.55)
         }.lineLimit(1).frame(minWidth: 72,maxWidth: .infinity, alignment: .leading)
     }
 
     private enum Trend { case context, total, daily }
 
-    private func inspector(_ row: DashboardRow) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
+    private func inspector(_ snapshot: DashboardRow) -> some View {
+        let row = model.rows.first(where: { $0.id == snapshot.id }) ?? snapshot
+        return VStack(alignment: .leading, spacing: 20) {
             HStack {
+                providerIcon(row.provider, size: 32)
                 Text(sessionTitle(row)).font(.title2.bold()).lineLimit(2)
                 Spacer()
                 Button(tr("Done","完成")) { inspected = nil }.keyboardShortcut(.cancelAction)
             }
-            Text(row.project).textSelection(.enabled).foregroundColor(muted)
-            Text(row.provider + " · " + row.status)
+            HStack {
+                if !row.project.isEmpty {
+                    Label(row.project, systemImage: "folder").lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled).help(row.project)
+                }
+                Spacer()
+                Text(row.provider + " · " + row.status).fixedSize()
+            }.font(.callout).foregroundColor(muted)
+            Divider()
+            if isAntigravity(row), let steps = row.stepCount { metric(tr("Steps","步骤"),steps) }
             if !isAntigravity(row) {
                 HStack {
                     metric(tr("Total tokens","累计 Token"), row.total)
@@ -489,12 +545,14 @@ struct DashboardView: View {
                 }
                 trendCard(row)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !row.links.isEmpty { linksCard(row) }
-                    card(tr("Session History","会话历史")) { historyEntries(row.history) }
-                }
-            }.frame(height: 125)
+            if !row.links.isEmpty || !row.history.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !row.links.isEmpty { linksCard(row) }
+                        if !row.history.isEmpty { card(tr("Session History","会话历史")) { historyEntries(row.history) } }
+                    }
+                }.frame(maxHeight: 125)
+            }
         }.padding(28).frame(width: 600)
     }
 
@@ -518,16 +576,14 @@ struct DashboardView: View {
         }
     }
 
-    private var footer: some View {
+    private var monitoring: some View {
         let offline = providers.allSatisfy { model.disabled.contains($0) || model.missingSources.contains($0) }
         return HStack(spacing: 7) {
             Circle().fill(offline ? muted : paused ? Color.orange : Color(rgb: 0x3bb980)).frame(width: 7,height: 7)
             Text(offline ? tr("No active sources","暂无可用平台") : paused ? tr("Auto handoff paused","自动交接已暂停") : tr("Monitoring","监控中"))
-            Spacer()
-            Text(tr("Today  ","今日新增  ") + (model.days.last?.tokens ?? 0).formatted() + " tokens")
-        }.font(.system(size: 11)).foregroundColor(muted)
-            .padding(.horizontal, 40).frame(height: 28).overlay(alignment: .top) { line.frame(height: 1) }
+        }.font(.system(size: 11)).foregroundColor(muted).lineLimit(1).minimumScaleFactor(0.82)
     }
+
     private func providerIcon(_ name: String, size: CGFloat) -> some View {
         Image(nsImage: ProviderIcon.image(for: name))
             .resizable()
@@ -704,5 +760,12 @@ private struct HoverWash: ViewModifier {
             .background(Color.primary.opacity(hovered ? 0.055 : 0), in: RoundedRectangle(cornerRadius: radius))
             .onHover { hovered = $0 }
             .animation(reduced ? nil : .easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+private struct PressFeedback: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.42)
     }
 }
