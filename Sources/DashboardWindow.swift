@@ -62,7 +62,7 @@ final class DashboardWindow: NSObject, NSWindowDelegate {
             let id: Int64 = 1505254580
             do {
                 let (tag, page) = try await UpdateChecker.latest(repositoryID: id)
-                let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+                let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
                 guard UpdateChecker.isNewer(tag, than: current) else {
                     self.model.notice = self.model.text("当前已是最新版本 · ", "Up to date · ") + current
                     return

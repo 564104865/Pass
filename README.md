@@ -1,6 +1,6 @@
 # Pass
 
-macOS 菜单栏工具，监控 Codex Desktop、Claude Code 和 WorkBuddy 的上下文用量。会话达到阈值且当前任务结束后，Pass 会询问是否交接。
+macOS 菜单栏工具，监控 Codex Desktop、Claude Code 和 WorkBuddy 的上下文用量，支持浏览 Antigravity 会话。会话达到阈值且当前任务结束后，Pass 会询问是否交接。
 
 ## 使用
 
@@ -26,6 +26,12 @@ Codex 直建模式把指令发给新会话。创建失败时提供手动复制�
 
 菜单中的交接历史最多保留 50 条状态，使用会话标识的摘要，不记录消息正文，可手动清空。待投递记录另存于本机偏好设置，含目标日志路径、偏移量和消息摘要，用于重启恢复。
 
+## 平台支持
+
+macOS 客户端使用 SwiftUI、AppKit 和原生菜单栏。平台图标优先取自已安装的应用，缺失时使用彩色系统符号。会话列表中已用比例达到 80% 时显示橙色，达到 95% 时显示红色。
+
+`PassCore` 是不依赖 AppKit 的 Swift 库，包含平台能力、确认策略和剩余用量计算。Windows 和 Linux 上运行 `swift test` 只构建和测试该库。目前仅 macOS 提供桌面应用。移植桌面端还需要分别实现客户端数据路径、文件监听、进程调用、凭据与偏好存储、托盘和确认窗口。
+
 ## 构建
 
 需要 macOS 13 或更高版本、Xcode 和 Swift 5.9 或更高版本。
@@ -36,7 +42,7 @@ scripts/build-app.sh
 open .build/Pass.app
 ```
 
-可用 `PASS_NATIVE_EVENTS=1 PASS_TEST_500MB=1 swift test` 额外测试真实文件事件和两份 500 MB 日志。脚本使用本机临时签名。长期使用可将生成的 Pass.app 移到 ~/Applications，再在设置中开启登录启动。命令行参数 `--settings` 打开设置，`--dump` 输出最近十个会话的本地诊断信息。
+可用 `PASS_NATIVE_EVENTS=1 PASS_TEST_500MB=1 swift test` 额外测试真实文件事件和分块读取。测试按顺序生成两份约 500 MB 的临时模拟日志，每份验证后删除。日常运行不生成这些文件。脚本使用本机临时签名。长期使用可将生成的 Pass.app 移到 ~/Applications，再在设置中开启登录启动。命令行参数 `--settings` 打开设置，`--dump` 输出最近十个会话的本地诊断信息。
 
 ## 客户端与数据
 
@@ -45,6 +51,9 @@ open .build/Pass.app
 | Codex Desktop | `$CODEX_HOME/sessions`，默认 `~/.codex/sessions` | 需要 codex CLI 的 app-server 和 queue。通过新追加的用户消息核对投递，收到消息不代表任务已完成。 |
 | Claude Code | `~/.claude/projects` | 需要支持 --bg 的 claude CLI，依据后台启动回执判断。 |
 | WorkBuddy | `~/.workbuddy-ai/projects` | 通过深链打开客户端，仍需手动发送。 |
+| Antigravity | `~/.gemini/antigravity/conversation_summaries.db` | 只读最近 100 个未终止的顶层会话。点击“复制交接指令”后自行粘贴到新会话。 |
+
+Antigravity 适配依据 2.41.1 的本地索引结构。只取标题、工作区、时间、标识与状态，不读取消息正文、预览或原始摘要。以 SQLite 只读模式查询，不修改会话记录。SQLite 可能在客户端目录维护 WAL 共享内存和读锁。关闭“附带历史对话与 Git 状态”后复制的指令不含标题和工作区。索引缺失或表结构不兼容时跳过。没有可核对的 Token 数据，因此不显示用量、不触发自动交接，也不会自动发送消息。
 
 客户端日志和命令格式可能随版本变化。各平台累计量口径不同，Claude 和 WorkBuddy 窗口大小依赖模型估算。显示待确认时，请先检查目标客户端，避免重复发送。
 
@@ -52,7 +61,7 @@ Pass 只读查询 Codex 本地数据库，不移动原会话文件。旧版归�
 
 从 1.1.1 起，摘要默认存到 `~/Library/Application Support/Pass/handoffs`，启动时清理超过 30 天的新版私有摘要。可选 7、90 天或关闭自动清理。关闭“附带历史对话与 Git 状态”会同时停止保存摘要。项目路径、自定义模板和明确指定的占位符仍可能传给客户端。
 
-项目存储模式使用 `.omo/handoffs/`，请加入项目的 .gitignore。此模式不会自动清理。新诊断日志位于 `~/Library/Application Support/Pass/diagnostics/Pass.log`，只记录固定事件名。旧日志和旧摘要不会自动迁移或删除。
+项目存储模式使用 `.omo/handoffs/`，请加入项目的 .gitignore。此模式不会自动清理。新诊断日志位于 `~/Library/Application Support/Pass/diagnostics/Pass.log`，只记录固定事件名，写入将超过 512 KiB 时截断。旧日志和旧摘要不会自动迁移或删除。
 
 ## 升级旧版
 

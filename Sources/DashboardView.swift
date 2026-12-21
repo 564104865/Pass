@@ -20,8 +20,10 @@ struct DashboardView: View {
             header
             Divider()
             HSplitView {
-                sidebar.frame(minWidth: 165, idealWidth: 190, maxWidth: 230)
-                sessions(groups).background(Color(nsColor: .windowBackgroundColor)).frame(minWidth: 295, idealWidth: 335, maxWidth: 460)
+                sidebar.frame(minWidth: 165, idealWidth: 182, maxWidth: 220)
+                sessions(groups)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .frame(minWidth: 305, idealWidth: 350, maxWidth: 460)
                 detail.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -34,11 +36,14 @@ struct DashboardView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Image(systemName: "rectangle.split.3x1")
-                .font(.title2)
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
                 .accessibilityHidden(true)
             Text(tr("Session Center", "会话中心"))
-                .font(.title2.weight(.semibold))
+                .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             Button { model.send(.refresh) } label: {
                 Label(tr("Refresh", "刷新"), systemImage: "arrow.clockwise")
@@ -56,12 +61,12 @@ struct DashboardView: View {
         }
         .controlSize(.regular)
         .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.vertical, 9)
         .background(.bar)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 13) {
             VStack(alignment: .leading, spacing: 3) {
                 sidebarHeading(tr("Library", "会话库"))
                 ForEach(SessionFilter.allCases) { item in
@@ -120,7 +125,7 @@ struct DashboardView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
             .contentShape(Rectangle())
             .background {
                 if selected {
@@ -157,9 +162,10 @@ struct DashboardView: View {
                 .fixedSize()
                 .help(tr("Sort within groups", "组内排序"))
             }
-            .padding(8)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .padding(12)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .padding(9)
             Divider()
 
             if groups.isEmpty {
@@ -177,11 +183,16 @@ struct DashboardView: View {
                                     sessionRow(row).id(row.id).tag(row.id)
                                 }
                             } header: {
-                                HStack(spacing: 5) {
-                                    Text(groupTitle(group.id.priority))
-                                    Text("·").accessibilityHidden(true)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder").accessibilityHidden(true)
                                     Text(projectName(group.id.path))
+                                        .fontWeight(.semibold)
+                                        .layoutPriority(1)
+                                    Spacer(minLength: 4)
+                                    Text(groupTitle(group.id.priority))
+                                        .foregroundStyle(.secondary)
                                 }
+                                .font(.caption)
                                 .lineLimit(1)
                                 .help(group.id.path)
                             }
@@ -198,17 +209,12 @@ struct DashboardView: View {
     }
 
     private func sessionRow(_ row: DashboardRow) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: statusIcon(row))
-                .symbolRenderingMode(.monochrome)
-                .foregroundStyle(statusColor(row))
-                .frame(width: 15)
-                .padding(.top, 2)
-                .accessibilityHidden(true)
+        HStack(spacing: 8) {
+            providerIcon(row.provider, size: 26)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Text(sessionTitle(row))
-                        .fontWeight(.medium)
+                        .font(.callout.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     if row.favorite {
@@ -219,15 +225,24 @@ struct DashboardView: View {
                         Image(systemName: "pin.fill").font(.caption)
                             .accessibilityLabel(tr("Pinned", "已置顶"))
                     }
+                    Text(row.activity, style: .relative)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
                 HStack(spacing: 5) {
                     Text(row.provider)
                     Text("·").accessibilityHidden(true)
+                    Image(systemName: statusIcon(row))
+                        .foregroundStyle(statusColor(row))
+                        .accessibilityHidden(true)
                     Text(statusTitle(row))
                     Spacer(minLength: 0)
-                    Text(row.activity, style: .relative)
-                        .monospacedDigit()
-                        .layoutPriority(1)
+                    if let fraction = usageFraction(row) {
+                        miniUsage(fraction)
+                            .layoutPriority(1)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -236,6 +251,14 @@ struct DashboardView: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+
+    private func providerIcon(_ name: String, size: CGFloat) -> some View {
+        Image(nsImage: ProviderIcon.image(for: name))
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 
     private var detail: some View {
@@ -270,14 +293,23 @@ struct DashboardView: View {
             } else if let row = selectedRow {
                 VStack(spacing: 0) {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 12) {
                             sessionHeader(row)
-                            usageCard(row)
-                            trendCard(row)
+                            if isAntigravity(row) {
+                                Text(tr(
+                                    "Session metadata only. Copy the handoff into a new chat.",
+                                    "仅提供会话信息，可复制交接指令到新会话。"
+                                ))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            } else {
+                                usageCard(row)
+                                trendCard(row)
+                            }
                             linksCard(row)
                             card(tr("Session History", "会话历史")) { historyEntries(row.history) }
                         }
-                        .padding(20)
+                        .padding(16)
                         .frame(maxWidth: 900)
                         .frame(maxWidth: .infinity)
                     }
@@ -309,19 +341,25 @@ struct DashboardView: View {
                     row.pinned ? tr("Unpin", "取消置顶") : tr("Pin", "置顶"),
                     icon: row.pinned ? "pin.fill" : "pin", active: row.pinned
                 ) { model.send(.pin, row.id) }
-                iconAction(
-                    row.ignored ? tr("Stop Ignoring", "取消忽略") : tr("Ignore", "忽略"),
-                    icon: row.ignored ? "eye.slash.fill" : "eye.slash", active: row.ignored
-                ) { model.send(.ignore, row.id) }
+                if !isAntigravity(row) {
+                    iconAction(
+                        row.ignored ? tr("Stop Ignoring", "取消忽略") : tr("Ignore", "忽略"),
+                        icon: row.ignored ? "eye.slash.fill" : "eye.slash", active: row.ignored
+                    ) { model.send(.ignore, row.id) }
+                }
             }
             HStack(spacing: 7) {
-                Text(row.provider)
+                HStack(spacing: 4) {
+                    providerIcon(row.provider, size: 18)
+                    Text(row.provider).fontWeight(.semibold).foregroundStyle(.primary)
+                }
                 if !row.model.isEmpty {
                     Text("·").accessibilityHidden(true)
                     Text(row.model)
                 }
                 Spacer()
                 Label(statusTitle(row), systemImage: statusIcon(row))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(statusColor(row))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -329,6 +367,7 @@ struct DashboardView: View {
             }
             .font(.callout)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
             if !row.project.isEmpty {
                 Label(row.project, systemImage: "folder")
                     .font(.caption)
@@ -361,22 +400,28 @@ struct DashboardView: View {
                 Text(tr("Session busy", "会话忙碌")).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Button {
-                sendSessionAction(.resume, id: row.id)
-            } label: {
-                Label(tr("Resume", "续接"), systemImage: "play")
+            if !isAntigravity(row) {
+                Button {
+                    sendSessionAction(.resume, id: row.id)
+                } label: {
+                    Label(tr("Resume", "续接"), systemImage: "play")
+                }
+                .disabled(row.busy)
             }
-            .disabled(row.busy)
             Button {
                 sendSessionAction(.immediate, id: row.id)
             } label: {
-                Label(tr("Handoff Now", "立即交接"), systemImage: "arrow.right.circle")
+                if isAntigravity(row) {
+                    Label(tr("Copy Handoff Instructions", "复制交接指令"), systemImage: "doc.on.doc")
+                } else {
+                    Label(tr("Handoff Now", "立即交接"), systemImage: "arrow.right.circle")
+                }
             }
             .buttonStyle(.borderedProminent)
             .disabled(row.busy)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
         .background(.bar)
     }
 
@@ -387,23 +432,19 @@ struct DashboardView: View {
 
     private func usageCard(_ row: DashboardRow) -> some View {
         card(tr("Context Usage", "上下文用量")) {
-            let used = max(0, row.used)
-            let window = max(0, row.window)
-            if window > 0 {
-                let fraction = Double(used) / Double(window)
-                HStack {
-                    Text("\(used.formatted()) / \(window.formatted())")
-                        .monospacedDigit()
+            if let fraction = usageFraction(row) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(usagePercentage(fraction))
+                        .font(.title.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(usageColor(fraction))
                     Spacer()
-                    Text(fraction.formatted(.percent.precision(.fractionLength(0))))
-                        .fontWeight(.semibold)
+                    Text("\(max(0, row.used).formatted()) / \(row.window.formatted())")
+                        .font(.callout)
                         .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
-                .font(.callout)
-                ProgressView(value: min(fraction, 1))
-                    .tint(row.needsAttention ? Color.orange : Color.accentColor)
-                    .accessibilityLabel(tr("Context used", "已用上下文"))
-                    .accessibilityValue(fraction.formatted(.percent.precision(.fractionLength(0))))
+                usageBar(fraction, height: 6)
+                    .accessibilityHidden(true)
             } else {
                 Text(tr("Context window unavailable", "暂无上下文窗口数据"))
                     .font(.callout)
@@ -416,6 +457,51 @@ struct DashboardView: View {
                 metric(tr("Compactions", "压缩"), row.compactions)
             }
         }
+    }
+
+    private func isAntigravity(_ row: DashboardRow) -> Bool {
+        row.provider == "Antigravity"
+    }
+
+    private func usageFraction(_ row: DashboardRow) -> Double? {
+        guard !isAntigravity(row), row.window > 0 else { return nil }
+        return Double(max(0, row.used)) / Double(row.window)
+    }
+
+    private func usageColor(_ fraction: Double) -> Color {
+        if fraction >= 0.95 { return .red }
+        if fraction >= 0.8 { return .orange }
+        return .accentColor
+    }
+
+    private func usagePercentage(_ fraction: Double) -> String {
+        fraction.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func usageBar(_ fraction: Double, height: CGFloat) -> some View {
+        GeometryReader { geometry in
+            Capsule()
+                .fill(Color.primary.opacity(0.15))
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(usageColor(fraction))
+                        .frame(width: geometry.size.width * CGFloat(min(fraction, 1)))
+                }
+        }
+        .frame(height: height)
+    }
+
+    private func miniUsage(_ fraction: Double) -> some View {
+        HStack(spacing: 4) {
+            usageBar(fraction, height: 3)
+                .frame(width: 24)
+            Text(usagePercentage(fraction))
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tr("Context used", "已用上下文"))
+        .accessibilityValue(usagePercentage(fraction))
     }
 
     private func metric(_ title: String, _ value: Int) -> some View {
@@ -546,11 +632,11 @@ struct DashboardView: View {
     }
 
     private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(13)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
         .overlay {

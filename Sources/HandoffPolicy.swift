@@ -1,12 +1,7 @@
 import Foundation
 
-enum HandoffRequest {
-    case threshold, immediate, resume
-
-    func approved(ask: () -> Bool) -> Bool {
-        self == .immediate || ask()
-    }
-}
+import PassCore
+typealias HandoffRequest = PassCore.HandoffRequest
 
 // UI-owned state must survive monitor refreshes, including while a worker
 // holds the original snapshot. Never mutate the monitor's parsing state.

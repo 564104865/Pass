@@ -1,3 +1,4 @@
+import PassCore
 import AppKit
 
 enum TriggerRules {
@@ -94,8 +95,7 @@ enum TriggerRules {
         }
 
         private func remainingTokens(in t: ThreadState) -> Int? {
-            guard t.window > 0, t.used > 0 else { return nil }
-            return max(0, t.window - t.used)
+            ContextUsage.remaining(used: t.used, window: t.window)
         }
     }
 
@@ -148,6 +148,7 @@ enum TriggerRules {
     }
 
     static func reason(_ t: ThreadState, defaults: UserDefaults) -> String {
+        guard t.provider.supportsAutoHandoff else { return "" }
         guard let stored = defaults.dictionary(forKey: overridesKey)?[t.provider.rawValue] else {
             return inheritedCondition(defaults)?.matchDescription(t) ?? ""
         }
@@ -183,7 +184,7 @@ enum TriggerRules {
         for (provider, input) in inputs {
             do {
                 let stored = try input.validate().stored
-                guard provider != .zcode, provider != .workbuddy || stored["compactions"] == nil else {
+                guard provider.supportsAutoHandoff, provider != .workbuddy || stored["compactions"] == nil else {
                     throw ValidationError(message: "该平台不支持此条件。")
                 }
                 overrides[provider.rawValue] = stored.isEmpty ? nil : stored

@@ -29,6 +29,7 @@ final class DashboardModel: ObservableObject {
     func text(_ zh: String, _ en: String) -> String { english ? en : zh }
 
     private static let translations = [
+        "已复制，等待手动发送": "Copied · Send manually",
         "手动交接": "Manual handoff", "已确认交接": "Handoff confirmed", "摘要未保存": "Summary not saved",
         "等待手动发送": "Waiting for manual send", "任务已启动": "Task started", "未发送，可手动复制": "Not sent · Copy available",
         "未启动": "Not started", "源会话变化，取消发送": "Source changed · Send cancelled",
@@ -62,6 +63,7 @@ final class DashboardModel: ObservableObject {
             else if t.lastEvent == "task_complete" { status = text("本轮完成", "Turn complete") }
             else if t.lastEvent == "turn_aborted" { status = text("已停止", "Stopped") }
             else if t.lastEvent == "task_started" { status = text("运行中", "Running") }
+            else if t.provider == .antigravity { status = text("仅会话信息", "Metadata only") }
             else { status = text("未知", "Unknown") }
             let identifier = " · " + HandoffCoordinator.token(key).prefix(6) + " · "
             return DashboardRow(id: key, title: title(t), project: project(t), provider: t.provider.displayName,

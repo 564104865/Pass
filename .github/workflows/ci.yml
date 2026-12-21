@@ -1,4 +1,4 @@
-name: macOS
+name: Pass
 on: [push, pull_request]
 permissions:
   contents: read
@@ -14,3 +14,17 @@ jobs:
       - run: swift test
       - run: scripts/build-app.sh
       - run: python3 scripts/verify-bundle.py
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.1.2-release
+          swift-build: 6.1.2-RELEASE
+      - run: swift test

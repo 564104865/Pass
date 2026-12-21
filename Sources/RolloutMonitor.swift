@@ -2,35 +2,8 @@ import Foundation
 import CoreServices
 import Darwin
 
-enum ProviderKind: String {
-    case codex = "codex"
-    case claude = "claude"
-    case workbuddy = "workbuddy"
-    case zcode = "zcode"
-
-    var displayName: String {
-        switch self {
-        case .codex: return "Codex"
-        case .claude: return "Claude Code"
-        case .workbuddy: return "WorkBuddy"
-        case .zcode: return "ZCode"
-        }
-    }
-
-    /// Only Codex Desktop exposes a CLI to inject a message into an open thread.
-    var supportsAutoInject: Bool { self == .codex }
-
-    var supportsAutoHandoff: Bool { self != .zcode }
-
-    var handoffDescription: String {
-        switch self {
-        case .codex: return "通过 Codex 队列投递指令"
-        case .claude: return "通过 Claude Code 后台执行"
-        case .workbuddy: return "打开客户端，需手动发送"
-        case .zcode: return "复制交接指令到剪贴板"
-        }
-    }
-}
+import PassCore
+typealias ProviderKind = PassCore.ProviderKind
 
 final class ThreadState {
     let filePath: String
@@ -165,6 +138,7 @@ final class RolloutMonitor {
     let sessionsDir: URL
     let claudeProjectsDir: URL
     let workbuddyProjectsDir: URL
+    private let antigravityDB: URL?
     private let queue = DispatchQueue(label: "io.passapp.Pass.monitor", qos: .utility)
 
     private var cursors: [String: FileCursor] = [:]
@@ -216,11 +190,13 @@ final class RolloutMonitor {
         self.init(
             codexHome: codexHome,
             claudeProjectsDir: home.appendingPathComponent(".claude/projects"),
-            workbuddyProjectsDir: home.appendingPathComponent(".workbuddy-ai/projects")
+            workbuddyProjectsDir: home.appendingPathComponent(".workbuddy-ai/projects"),
+            antigravityDB: home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
         )
     }
 
-    init(codexHome: URL, claudeProjectsDir: URL, workbuddyProjectsDir: URL) {
+    init(codexHome: URL, claudeProjectsDir: URL, workbuddyProjectsDir: URL, antigravityDB: URL? = nil) {
+        self.antigravityDB = antigravityDB
         self.codexHome = codexHome
         sessionsDir = codexHome.appendingPathComponent("sessions")
         self.claudeProjectsDir = claudeProjectsDir
@@ -403,7 +379,7 @@ final class RolloutMonitor {
             }
             return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
         }.map { $0.detachedCopy() }
-        let published = Array(snap)
+        let published = Array(snap) + AntigravityProvider.sessions(at: antigravityDB)
         var currentTitles = titles
         for state in states.values where !state.customTitle.isEmpty && currentTitles[state.threadId] == nil {
             currentTitles[state.threadId] = state.customTitle
@@ -600,7 +576,7 @@ final class RolloutMonitor {
         case .codex: applyCodex(obj: obj, to: state)
         case .claude: applyClaude(obj: obj, to: state)
         case .workbuddy: applyWorkBuddy(obj: obj, to: state)
-        case .zcode: break
+        case .antigravity, .zcode: break
         }
     }
 

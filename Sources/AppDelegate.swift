@@ -81,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.onUpdate = { [weak self] snap in
             guard let self else { return }
             self.threads = self.sessions.update(snap)
-            self.insights.observe(self.threads.filter { !self.isArchived($0) })
+            self.insights.observe(self.threads.filter { $0.provider.supportsAutoHandoff && !self.isArchived($0) })
             self.hasScanned = true
             self.refreshUI()
         }
@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
+            button.imagePosition = .imageLeading
             button.title = "◐ …"
             button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         }
@@ -227,20 +228,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shortcut.state = dashboard.shortcut.enabled ? .on : .off
         menu.addItem(shortcut)
         menu.addItem(.separator())
-        let live = threads.filter { ($0.window > 0 || $0.used > 0) && !isArchived($0) }
+        let live = threads.filter { ($0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && !isArchived($0) }
         let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
         addInfo("活跃会话（\(live.count)）", to: menu, color: .secondaryLabelColor, weight: .medium, size: 12)
 
         if live.isEmpty {
-            addInfo("没有活跃的 Codex / Claude Code / WorkBuddy 会话", to: menu, color: .secondaryLabelColor, size: 12)
+            addInfo("暂无可用会话", to: menu, color: .secondaryLabelColor, size: 12)
         } else {
             // Level 1: one entry per tool; level 2: its sessions; level 3: session details / actions.
-            for provider in [ProviderKind.codex, .claude, .workbuddy, .zcode] {
+            for provider in [ProviderKind.codex, .claude, .workbuddy, .antigravity, .zcode] {
                 let list = live.filter { $0.provider == provider }
                 if list.isEmpty { continue }
                 let pending = list.filter { !$0.handoffDone && !$0.createdThread }
                 let rep = pending.first ?? list.first!
                 let toolItem = NSMenuItem(title: "\(provider.displayName) · \(compactStatus(for: rep, mode: mode))（\(list.count)）", action: nil, keyEquivalent: "")
+                toolItem.image = menuIcon(provider.displayName)
                 let toolSub = NSMenu()
                 toolSub.autoenablesItems = false
                 // Level 2 is grouped by project (working directory); threads of the same project stay together.
@@ -273,7 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let archivedList = threads.filter { ($0.window > 0 || $0.used > 0) && isArchived($0) }
+        let archivedList = threads.filter { ($0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && isArchived($0) }
             .sorted { $0.lastActivity > $1.lastActivity }
         if !archivedKeys.isEmpty {
             let archItem = NSMenuItem(title: "已归档（\(archivedKeys.count)）", action: nil, keyEquivalent: "")
@@ -332,8 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let displayItem = NSMenuItem(title: "显示样式", action: nil, keyEquivalent: "")
         let displayMenu = NSMenu()
         let modes = [
-            "只显示剩余百分比（◐ 余46%）",
-            "剩余 / 窗口（◐ 余92k/200k）",
+            "只显示剩余百分比（余46%）",
+            "剩余 / 窗口（余92k/200k）",
             "模型 + 剩余（DS 余92k）",
         ]
         let curMode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
@@ -360,6 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let it = NSMenuItem(title: pair.1, action: #selector(selectStatusSource(_:)), keyEquivalent: "")
             it.target = self
             it.tag = i
+            if pair.0 != "auto" { it.image = menuIcon(pair.1) }
             it.state = (pair.0 == curSource) ? .on : .off
             sourceMenu.addItem(it)
         }
@@ -418,8 +421,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func menuIcon(_ name: String) -> NSImage? {
+        let icon = ProviderIcon.image(for: name).copy() as? NSImage
+        icon?.size = NSSize(width: 17, height: 17)
+        return icon
+    }
+
     private func sessionMenuItem(for cur: ThreadState, archivedView: Bool = false) -> NSMenuItem {
-        let stored = monitor.title(for: cur.threadId)
+        let stored = cur.provider == .antigravity ? cur.customTitle : monitor.title(for: cur.threadId)
         let title = stored.isEmpty ? cur.customTitle : stored
         let name = title.isEmpty ? "会话 \(cur.threadId.prefix(8))" : title
         let doneSuffix = archivedView ? "" : ((cur.handoffDone || cur.createdThread) ? "（已交接）" : "")
@@ -432,6 +441,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let projPath = projectPath(cur)
         addInfo("项目 \(projPath.isEmpty ? "未知" : projPath)", to: sub, color: .secondaryLabelColor)
 
+        if cur.provider == .antigravity && !archivedView {
+            addInfo("仅会话信息 · 用量不可用", to: sub, color: .secondaryLabelColor)
+            let copy = NSMenuItem(title: "复制交接指令", action: #selector(handoffSession(_:)), keyEquivalent: "")
+            copy.target = self
+            copy.representedObject = sessionKey(cur)
+            sub.addItem(copy)
+            item.submenu = sub
+            return item
+        }
         let remaining = max(0, cur.window - cur.used)
         let remPct = cur.window > 0 ? Double(remaining) / Double(cur.window) * 100 : 0
         addInfo(String(format: "窗口 %@ · 剩余 %@（%.1f%%）", fmt(cur.window), fmt(remaining), remPct), to: sub, color: .secondaryLabelColor)
@@ -494,6 +512,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let live = threads.filter { $0.window > 0 && $0.provider != .zcode && !isArchived($0) }
         guard !live.isEmpty else {
+            if threads.contains(where: { $0.provider == .antigravity && !isArchived($0) }) {
+                button.image = menuIcon("Antigravity")
+                button.title = " Pass"
+                button.toolTip = "Antigravity · 用量不可用"
+                return
+            }
+            button.image = nil
             button.title = hasScanned ? "◐ 无会话" : "◐ …"
             button.toolTip = "Pass · 未发现活跃会话"
             return
@@ -517,7 +542,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let only = chosen {
             let s = compactStatus(for: only, mode: mode)
-            button.title = (mode == 2) ? s : "◐ " + s
+            button.image = menuIcon(only.provider.displayName)
+            button.title = " " + s
         }
         var tipLines: [String] = []
         for t in live {
@@ -531,6 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func compactStatus(for t: ThreadState, mode: Int) -> String {
+        if t.provider == .antigravity { return "仅会话信息" }
         let remaining = max(0, t.window - t.used)
         let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
         switch mode {
@@ -569,6 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .codex: return "Codex"
         case .claude: return "Claude"
         case .workbuddy: return "WB"
+        case .antigravity: return "Antigravity"
         case .zcode: return "ZCode"
         }
     }
@@ -614,7 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !isPrompting, NSApp.modalWindow == nil else { return }
         let now = Date()
         for t in threads {
-            guard t.provider != .zcode else { continue }
+            guard t.provider.supportsAutoHandoff else { continue }
             guard !isArchived(t), deliveries.pending(for: sessionKey(t), file: t.filePath) == nil,
                   (busyUntil[sessionKey(t)] ?? .distantPast) <= now else { continue }
             guard !t.handoffDone, !t.createdThread, !t.triggering else { continue }
@@ -675,6 +703,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func requestHandoff(_ t: ThreadState, source: HandoffRequest) {
         guard !isPrompting, !t.triggering, deliveries.pending(for: sessionKey(t), file: t.filePath) == nil else { return }
+        if t.provider == .antigravity {
+            guard source == .immediate, !isArchived(t) else { return }
+            let message = AntigravityProvider.handoff(t, share: UserDefaults.standard.bool(forKey: Privacy.history))
+            let board = NSPasteboard.general
+            board.clearContents()
+            let copied = board.setString(message, forType: .string)
+            if copied { coordinator.record(sessionKey(t), "已复制，等待手动发送") }
+            let model = dashboard.model
+            model.notice = copied ? model.text("已复制，请在 Antigravity 新会话粘贴发送。", "Copied. Paste into a new Antigravity chat.")
+                : model.text("复制失败，请重试。", "Copy failed. Please retry.")
+            lastHandoffNote = model.notice
+            scheduleDashboardRefresh()
+            return
+        }
         isPrompting = true
         let before = fileStat(t.filePath)
         let resume = source == .resume || UserDefaults.standard.string(forKey: Prefs.handoffStrategy) == "resume"
@@ -799,7 +841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .codex: self.performCodexHandoff(t, filePath: t.filePath, message: draft.message, direct: draft.direct)
             case .claude: self.performClaudeHandoff(t, message: draft.message)
             case .workbuddy: self.performWorkBuddyHandoff(t, message: draft.message)
-            case .zcode: self.finishClipboardFallback(t, message: draft.message, reason: "ZCode 暂不支持自动交接")
+            case .antigravity, .zcode: self.finishClipboardFallback(t, message: draft.message, reason: "ZCode 暂不支持自动交接")
             }
         }
     }
@@ -816,7 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             performClaudeResume(t, message: msg)
         case .workbuddy:
             performWorkBuddyResume(t, message: msg)
-        case .zcode:
+        case .antigravity, .zcode:
             finishClipboardFallback(t, message: msg, reason: "ZCode 暂不支持自动续接")
         }
     }
@@ -842,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Human-readable session name used in notifications / new-thread naming:
     /// index title > last real user request > last assistant line > short id.
     private func displayName(for t: ThreadState) -> String {
+        if t.provider == .antigravity { return t.customTitle.isEmpty ? "Antigravity" : cleanDisplayLine(t.customTitle, max: 48) }
         let idx = monitor.title(for: t.threadId).trimmingCharacters(in: .whitespacesAndNewlines)
         if !idx.isEmpty && !looksLikeHandoffText(idx) { return cleanDisplayLine(idx, max: 32) }
         if !t.customTitle.isEmpty && !looksLikeHandoffText(t.customTitle) { return cleanDisplayLine(t.customTitle, max: 32) }
@@ -1214,7 +1257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dispRow.spacing = 8
         let dispLabel = NSTextField(labelWithString: "菜单栏显示：")
         let disp = NSPopUpButton()
-        disp.addItems(withTitles: ["只显示剩余百分比（◐ 余46%）", "剩余 / 窗口（◐ 余92k/200k）", "模型 + 剩余（DS 余92k）"])
+        disp.addItems(withTitles: ["只显示剩余百分比（余46%）", "剩余 / 窗口（余92k/200k）", "模型 + 剩余（DS 余92k）"])
         disp.selectItem(at: UserDefaults.standard.integer(forKey: Prefs.displayMode))
         displayPopup = disp
         dispRow.addArrangedSubview(dispLabel)
