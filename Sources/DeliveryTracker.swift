@@ -96,6 +96,7 @@ struct PendingDelivery: Codable, Equatable {
         }
     }
 
+    var destinationToken: String?
     private var anchor: Evidence?
     private var receipt: Evidence?
     private var startEvidence: Evidence?
@@ -140,11 +141,12 @@ struct PendingDelivery: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, file, offset, digest, identity, anchor, receipt, startEvidence, createdAt, phase, matched, turnID, observedTurnID, precedingStart, trackingEnded
+        case id, file, offset, digest, destinationToken, identity, anchor, receipt, startEvidence, createdAt, phase, matched, turnID, observedTurnID, precedingStart, trackingEnded
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        destinationToken = try values.decodeIfPresent(String.self, forKey: .destinationToken)
         anchor = try values.decodeIfPresent(Evidence.self, forKey: .anchor)
         startEvidence = try values.decodeIfPresent(Evidence.self, forKey: .startEvidence)
         receipt = try values.decodeIfPresent(Evidence.self, forKey: .receipt)
@@ -290,5 +292,15 @@ struct PendingDelivery: Codable, Equatable {
     private mutating func clearPrecedingTurn() {
         turnID = nil
         precedingStart = false
+    }
+}
+
+extension Dictionary where Key == String, Value == PendingDelivery {
+    // Older records only have the destination log path.
+    func pending(for key: String, file: String) -> PendingDelivery? {
+        if let source = self[key] { return source }
+        guard !isEmpty, key.hasPrefix("codex:") else { return nil }
+        let token = HandoffCoordinator.token(key)
+        return values.first { $0.destinationToken == token || (!file.isEmpty && $0.file == file) }
     }
 }

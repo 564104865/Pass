@@ -7,7 +7,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var monitor: RolloutMonitor { RolloutMonitor.shared }
     private var threads: [ThreadState] = []
     private var timer: Timer?
-    private var isPrompting = false
+    private var isPrompting = false {
+        didSet { if oldValue != isPrompting { scheduleDashboardRefresh() } }
+    }
+    private let dashboard = DashboardWindow()
+    private let insights = SessionInsights()
+    private var dashboardRefreshPending = false
     private var settingsWindow: NSWindow?
     private var lastHandoffNote: String = ""
     private var fallbackMessage: String?
@@ -41,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var busyUntil = [String: Date]()
     private var deliveries = [String: PendingDelivery]() {
         didSet {
+            scheduleDashboardRefresh()
             if let data = try? JSONEncoder().encode(deliveries) {
                 UserDefaults.standard.set(data, forKey: "pendingDeliveries")
             }
@@ -57,6 +63,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.register()
+        dashboard.model.onAction = { [weak self] action, key in self?.dashboardAction(action, key: key) }
+        dashboard.shortcut.action = { [weak self] in self?.openDashboard() }
+        if UserDefaults.standard.bool(forKey: "dashboardShortcut"), !dashboard.shortcut.enable() {
+            UserDefaults.standard.set(false, forKey: "dashboardShortcut")
+            dashboard.model.notice = dashboard.model.text("快捷键被占用，已关闭。", "Shortcut unavailable. Disabled.")
+        }
         DispatchQueue.global(qos: .utility).async {
             Privacy.expire(in: Privacy.root.appendingPathComponent("handoffs"),
                            days: UserDefaults.standard.integer(forKey: Privacy.retention))
@@ -69,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.onUpdate = { [weak self] snap in
             guard let self else { return }
             self.threads = self.sessions.update(snap)
+            self.insights.observe(self.threads.filter { !self.isArchived($0) })
             self.hasScanned = true
             self.refreshUI()
         }
@@ -92,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         requestNotificationAuth()
         let d = UserDefaults.standard
         log("app started prefs display=\(d.integer(forKey: Prefs.displayMode)) source=\(d.string(forKey: Prefs.statusSource) ?? "auto") archived=\(archivedKeys.count)")
+        if CommandLine.arguments.contains("--dashboard") { openDashboard() }
         if CommandLine.arguments.contains("--settings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.openSettings()
@@ -100,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dashboard.shortcut.disable()
         log("app terminated")
     }
 
@@ -125,6 +140,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func openDashboard() {
+        guard NSApp.modalWindow == nil else { return }
+        dashboard.show()
+        reloadDashboard()
+        monitor.reload()
+    }
+
+    @objc private func toggleShortcut() {
+        dashboard.toggleShortcut()
+    }
+
+    private func scheduleDashboardRefresh() {
+        guard dashboard.visible, !dashboardRefreshPending else { return }
+        dashboardRefreshPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.dashboardRefreshPending = false
+            self?.reloadDashboard()
+        }
+    }
+
+    private func reloadDashboard() {
+        guard dashboard.visible else { return }
+        let live = threads.filter { !$0.threadId.isEmpty && $0.provider != .zcode && !isArchived($0) }
+        dashboard.model.reload(live, insights: insights, coordinator: coordinator, deliveries: deliveries,
+                               locked: isPrompting, title: displayName(for:), project: projectPath)
+    }
+
+    private func dashboardAction(_ action: DashboardAction, key: String) {
+        let model = dashboard.model
+        defer { scheduleDashboardRefresh() }
+        switch action {
+        case .language:
+            model.english.toggle()
+            model.notice = ""
+            UserDefaults.standard.set(model.english, forKey: "dashboardEnglish")
+            dashboard.updateTitle()
+        case .shortcut: toggleShortcut()
+        case .refresh: monitor.reload()
+        case .settings: openSettings()
+        case .update: dashboard.checkUpdate()
+        case .clearHistory: clearHistory()
+        default:
+            guard let t = threads.first(where: { sessionKey($0) == key }), !isArchived(t), t.provider != .zcode else {
+                model.notice = model.text("会话已不可用，请刷新。", "Session unavailable. Refresh and try again.")
+                return
+            }
+            switch action {
+            case .favorite: insights.toggleFavorite(key)
+            case .pin: insights.togglePin(key)
+            case .ignore:
+                if coordinator.reminder(key) == .ignore { coordinator.clear(key) }
+                else { coordinator.postpone(key, session: t, choice: .ignore) }
+            case .immediate, .resume:
+                guard !isPrompting, !t.triggering, deliveries.pending(for: key, file: t.filePath) == nil, NSApp.modalWindow == nil else {
+                    model.notice = model.text("正在处理交接，请稍后再试。", "A handoff is pending.")
+                    return
+                }
+                model.notice = ""
+                requestHandoff(t, source: action == .immediate ? .immediate : .resume)
+            default: break
+            }
+        }
+    }
+
     // MARK: - Menu
 
     private func buildMenu() {
@@ -137,6 +216,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         monitor.reload()
         menu.removeAllItems()
+        let center = NSMenuItem(title: dashboard.model.text("会话管理中心…", "Session Center…"),
+                                action: #selector(openDashboard), keyEquivalent: "")
+        center.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: nil)
+        center.target = self
+        menu.addItem(center)
+        let shortcut = NSMenuItem(title: dashboard.model.text("全局快捷键  ⌃⌥⌘P", "Global shortcut  ⌃⌥⌘P"),
+                                  action: #selector(toggleShortcut), keyEquivalent: "")
+        shortcut.target = self
+        shortcut.state = dashboard.shortcut.enabled ? .on : .off
+        menu.addItem(shortcut)
+        menu.addItem(.separator())
         let live = threads.filter { ($0.window > 0 || $0.used > 0) && !isArchived($0) }
         let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
         addInfo("活跃会话（\(live.count)）", to: menu, color: .secondaryLabelColor, weight: .medium, size: 12)
@@ -382,7 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mute.representedObject = sessionKey(cur)
         mute.target = self
         sub.addItem(mute)
-        let pending = deliveries[sessionKey(cur)] != nil
+        let pending = deliveries.pending(for: sessionKey(cur), file: cur.filePath) != nil
         let actionItem = NSMenuItem(title: pending ? "等待投递回执…" : cur.triggering ? "正在交接…" : "立即交接此会话", action: #selector(handoffSession(_:)), keyEquivalent: "")
         actionItem.target = self
         actionItem.isEnabled = !cur.triggering && !pending
@@ -400,6 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshUI() {
+        scheduleDashboardRefresh()
         guard let button = statusItem?.button else { return }
         let live = threads.filter { $0.window > 0 && $0.provider != .zcode && !isArchived($0) }
         guard !live.isEmpty else {
@@ -484,7 +575,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Trigger engine
 
-    @objc private func clearHistory() { coordinator.clearHistory() }
+    @objc private func clearHistory() {
+        let alert = NSAlert()
+        alert.messageText = dashboard.model.text("清空交接历史、趋势与接续关系？", "Clear handoff history, trends and session links?")
+        alert.informativeText = dashboard.model.text("保留收藏、置顶和待投递记录。", "Favorites, pins and pending deliveries will be kept.")
+        alert.addButton(withTitle: dashboard.model.text("取消", "Cancel"))
+        alert.addButton(withTitle: dashboard.model.text("清空", "Clear"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        coordinator.clearHistory()
+        insights.clearHistory()
+        scheduleDashboardRefresh()
+    }
     @MainActor @objc private func editRules() {
         guard !isPrompting else { return }
         isPrompting = true
@@ -494,6 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleReminder(_ item: NSMenuItem) {
         guard let key = item.representedObject as? String,
               let t = threads.first(where: { sessionKey($0) == key }) else { return }
+        defer { scheduleDashboardRefresh() }
         if coordinator.reminder(key) == nil {
             coordinator.postpone(key, session: t, choice: .ignore)
         } else {
@@ -509,11 +611,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkDeliveries()
         automaticSources = automaticSources.filter { key, _ in threads.contains { $0.triggering && sessionKey($0) == key } }
         guard !UserDefaults.standard.bool(forKey: Prefs.paused) else { return }
-        guard !isPrompting else { return }
+        guard !isPrompting, NSApp.modalWindow == nil else { return }
         let now = Date()
         for t in threads {
             guard t.provider != .zcode else { continue }
-            guard !isArchived(t), deliveries[sessionKey(t)] == nil,
+            guard !isArchived(t), deliveries.pending(for: sessionKey(t), file: t.filePath) == nil,
                   (busyUntil[sessionKey(t)] ?? .distantPast) <= now else { continue }
             guard !t.handoffDone, !t.createdThread, !t.triggering else { continue }
             // Apply a cooldown to new handoff sessions.
@@ -572,7 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func requestHandoff(_ t: ThreadState, source: HandoffRequest) {
-        guard !isPrompting, !t.triggering, deliveries[sessionKey(t)] == nil else { return }
+        guard !isPrompting, !t.triggering, deliveries.pending(for: sessionKey(t), file: t.filePath) == nil else { return }
         isPrompting = true
         let before = fileStat(t.filePath)
         let resume = source == .resume || UserDefaults.standard.string(forKey: Prefs.handoffStrategy) == "resume"
@@ -599,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func currentCandidate(_ t: ThreadState) -> ThreadState? {
         guard let current = threads.first(where: { sessionKey($0) == sessionKey(t) }),
               current.filePath == t.filePath, current.lastActivity == t.lastActivity,
-              current.parsedVersion == t.parsedVersion, deliveries[sessionKey(t)] == nil,
+              current.parsedVersion == t.parsedVersion, deliveries.pending(for: sessionKey(t), file: t.filePath) == nil,
               !current.triggering, !isArchived(current) else { return nil }
         return current
     }
@@ -882,14 +984,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func enqueue(_ t: ThreadState, codex: String, target: String, file: String, message: String) {
-        guard let entry = try? PendingDelivery.prepare(file: file, message: message) else {
+        guard var entry = try? PendingDelivery.prepare(file: file, message: message) else {
             finishPending(t, note: "无法读取目标日志，未发送交接指令。")
             return
         }
         guard maySend(t) else { return }
         let key = sessionKey(t)
+        if target != t.threadId { entry.destinationToken = HandoffCoordinator.token("codex:" + target) }
         // Record the attempt before invoking the CLI, including across app restarts.
-        DispatchQueue.main.sync { deliveries[key] = entry }
+        let reserved = DispatchQueue.main.sync {
+            let destination = "codex:" + target
+            guard deliveries.pending(for: key, file: t.filePath) == nil,
+                  deliveries.pending(for: destination, file: file) == nil,
+                  !threads.contains(where: { sessionKey($0) == destination && destination != key && $0.triggering })
+            else { return false }
+            deliveries[key] = entry
+            return true
+        }
+        guard reserved else {
+            finishPending(t, note: "目标会话已有交接，已阻止重复发送。")
+            return
+        }
         let result = runProcess(codex, ["queue", "--thread", target, "--message", message], cwd: projectPath(t), timeout: 25)
         log("codex queue rc=\(result.status) target=\(target)")
         if result.status == 0 {
@@ -926,6 +1041,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.checking.remove(key)
                     guard self.deliveries[key]?.id == entry.id else { return }
                     if phase == .started {
+                        if let token = entry.destinationToken {
+                            self.insights.linkConfirmed(from: key, destinationToken: token)
+                        }
                         self.deliveries.removeValue(forKey: key)
                         guard let current = self.threads.first(where: { self.sessionKey($0) == key }) else {
                             self.coordinator.record(key, phase.label)
