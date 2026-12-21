@@ -20,8 +20,8 @@ final class DashboardModel: ObservableObject {
     @Published var missingSources = Set<String>()
     @Published var disabled = Set<String>()
     @Published var focusID: String?
+    @Published var sidebarRequested = false
     @Published var findRequested = false
-    @Published var historyRequested = false
     @Published var rows: [DashboardRow] = []
     @Published var english = UserDefaults.standard.bool(forKey: "dashboardEnglish")
     @Published var history: [String] = []
