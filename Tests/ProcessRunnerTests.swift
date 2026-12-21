@@ -17,3 +17,12 @@ final class ProcessRunnerTests: XCTestCase {
         XCTAssertEqual(ProcessRunner.run("/missing-pass-test", []).status, -1)
     }
 }
+
+extension ProcessRunnerTests {
+    func testDrainsBeyondCaptureLimit() {
+        let result = ProcessRunner.run("/bin/sh", ["-c", "head -c 10000000 /dev/zero; echo drained >&2"])
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.out.utf8.count, 8 * 1024 * 1024)
+        XCTAssertEqual(result.err, "drained\n")
+    }
+}

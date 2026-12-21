@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var strategyPopup: NSPopUpButton?
     private var codexViaPopup: NSPopUpButton?
     private var sessions = SessionList()
+    private var automaticSources = [String: (Date, UInt64)]()
     private var busyUntil = [String: Date]()
     private var deliveries = [String: PendingDelivery]() {
         didSet {
@@ -504,6 +505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func tick() {
         monitor.reload()
         checkDeliveries()
+        automaticSources = automaticSources.filter { key, _ in threads.contains { $0.triggering && sessionKey($0) == key } }
         guard !UserDefaults.standard.bool(forKey: Prefs.paused) else { return }
         guard !isPrompting else { return }
         let now = Date()
@@ -670,12 +672,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.busyUntil[self.sessionKey(current)] = Date().addingTimeInterval(10)
                         return
                     }
-                    self.performHandoff(for: latest, manual: false, strategyOverride: strategy)
+                    self.performHandoff(for: latest, confirmedSource: before, strategy: strategy)
                 }
             }
             return
         }
-        performHandoff(for: current, manual: source != .threshold, strategyOverride: strategy)
+        performHandoff(for: current, confirmedSource: nil, strategy: strategy)
     }
 
     @objc private func unarchiveSessionAction(_ sender: NSMenuItem) {
@@ -701,16 +703,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Handoff orchestration
 
-    private func performHandoff(for t: ThreadState, manual: Bool, strategyOverride: String? = nil) {
+    private func performHandoff(for t: ThreadState, confirmedSource: (Date, UInt64)?, strategy: String) {
         guard !t.triggering else { return }
         t.triggering = true
+        automaticSources[sessionKey(t)] = confirmedSource
+        let manual = confirmedSource == nil
         let pct = pctValue(t)
         let remaining = max(0, t.window - t.used)
         let provider = t.provider
         let threadId = t.threadId
         let filePath = t.filePath
         let generateSummary = UserDefaults.standard.bool(forKey: Prefs.generateSummary)
-        let strategy = strategyOverride ?? (UserDefaults.standard.string(forKey: Prefs.handoffStrategy) ?? "summary")
 
         log("handoff start manual=\(manual) strategy=\(strategy) provider=\(provider.rawValue) id=\(threadId) usedPct=\(String(format: "%.1f", pct * 100)) remaining=\(remaining) window=\(t.window) totalTokens=\(t.totalTokens)")
 
@@ -774,6 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let name = claudeSessionName(for: t)
+        guard maySend(t) else { return }
         let res = runProcess(claude, ["--bg", "--resume", t.threadId, "--name", name, message], cwd: t.cwd, timeout: 45)
         let combined = res.out + "\n" + res.err
         log("claude --bg --resume rc=\(res.status) out=\(res.out.trimmingCharacters(in: .whitespacesAndNewlines)) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
@@ -788,6 +792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func performWorkBuddyResume(_ t: ThreadState, message: String) {
         let url = "workbuddy-ai://chat/\(t.threadId)"
+        guard maySend(t) else { return }
         let res = runProcess("/usr/bin/open", [url], timeout: 10)
         log("workbuddy resume deeplink rc=\(res.status) url=\(url) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
         if res.status == 0 {
@@ -1142,6 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let name = claudeSessionName(for: t)
+        guard maySend(t) else { return }
         let res = runProcess(claude, ["--bg", "--name", name, message], cwd: t.cwd, timeout: 45)
         let combined = res.out + "\n" + res.err
         log("claude --bg rc=\(res.status) out=\(res.out.trimmingCharacters(in: .whitespacesAndNewlines)) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
@@ -1195,6 +1201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func performWorkBuddyHandoff(_ t: ThreadState, message: String, summaryPath: String?) {
         let url = workbuddyTaskURL(message: message, cwd: t.cwd)
+        guard maySend(t) else { return }
         let res = runProcess("/usr/bin/open", [url], timeout: 10)
         log("workbuddy deeplink rc=\(res.status) urlLen=\(url.count) err=\(res.err.trimmingCharacters(in: .whitespacesAndNewlines))")
         if res.status == 0 {
@@ -1296,12 +1303,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (m, s)
     }
 
+    // Called on a worker after slow preparation (Git snapshot or thread creation).
+    private func maySend(_ t: ThreadState) -> Bool {
+        guard let original = DispatchQueue.main.sync(execute: { automaticSources[sessionKey(t)] }) else { return true }
+        guard !isThreadBusy(t, now: Date()), !monitor.isSubagentActive(parentId: t.threadId),
+              !UserDefaults.standard.bool(forKey: Prefs.paused), original.0 != .distantPast,
+              fileStat(t.filePath) == original else {
+            DispatchQueue.main.async {
+                t.triggering = false
+                self.lastHandoffNote = "源会话状态已变化，本次交接已取消。"
+                self.notify(title: "Pass · 交接已取消", body: self.lastHandoffNote)
+            }
+            return false
+        }
+        return true
+    }
+
     private func enqueue(_ t: ThreadState, codex: String, target: String, file: String, message: String) {
         let stat = fileStat(file)
         guard stat.0 != .distantPast else {
             finishPending(t, note: "无法读取目标日志，未发送交接指令。")
             return
         }
+        guard maySend(t) else { return }
         let key = sessionKey(t)
         let entry = PendingDelivery(file: file, offset: stat.1, message: message)
         // Record the attempt before invoking the CLI, including across app restarts.
@@ -1316,7 +1340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DispatchQueue.main.async {
             t.triggering = false
-            if result.status != 0 && result.status != -2 {
+            if result.status == -1 {
                 self.deliveries.removeValue(forKey: key)
                 self.postpone(t, reason: "Codex 入队失败，请检查客户端后重试。")
                 return
@@ -1331,8 +1355,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !deliveries.isEmpty, nextCheck <= Date() else { return }
         nextCheck = Date().addingTimeInterval(5)
         for (key, entry) in deliveries {
-            guard let t = threads.first(where: { sessionKey($0) == key }),
-                  !t.triggering, checking.insert(key).inserted else { continue }
+            guard !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
+                  checking.insert(key).inserted else { continue }
             DispatchQueue.global(qos: .utility).async {
                 var updated = entry
                 let received = updated.check()
@@ -1340,9 +1364,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     self.checking.remove(key)
                     guard self.deliveries[key]?.id == entry.id else { return }
-                    if received, let current = self.threads.first(where: { self.sessionKey($0) == key }) {
-                        current.triggering = true
+                    if received {
                         self.deliveries.removeValue(forKey: key)
+                        guard let current = self.threads.first(where: { self.sessionKey($0) == key }) else {
+                            self.lastHandoffNote = "Codex 已收到交接指令。"
+                            self.notify(title: "Pass · 已投递", body: self.lastHandoffNote)
+                            return
+                        }
+                        current.triggering = true
                         self.finishHandoffSuccess(current, note: "Codex 已收到「\(self.displayName(for: current))」的交接指令。")
                     } else if !received && result.offset != entry.offset {
                         self.deliveries[key] = result
