@@ -3,21 +3,30 @@ import SwiftUI
 struct QuickOverview: View {
     @ObservedObject var model: DashboardModel
     let open: (String?) -> Void
+    @FocusState private var focus: Focus?
+    @State private var enteredActions = false
+
+    private enum Focus: Hashable {
+        case header
+        case session(String)
+        case center
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header
+        VStack(alignment: .leading, spacing: 10) {
+            focusAnchor
             Divider().padding(.horizontal, 8)
 
             if model.rows.isEmpty {
                 Label(model.text("暂无会话", "No sessions"), systemImage: "bubble.left")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     .frame(maxWidth: .infinity, minHeight: 76)
             } else {
                 VStack(spacing: 2) {
                     ForEach(model.rows.prefix(6)) { row in
                         Button { open(row.id) } label: { session(row) }
+                            .focused($focus, equals: .session(row.id))
                     }
                 }
             }
@@ -25,43 +34,70 @@ struct QuickOverview: View {
             Divider().padding(.horizontal, 8)
 
             Button { open(nil) } label: {
-                HStack {
+                HStack(spacing: 8) {
                     Text(model.text("打开会话中心", "Open Session Center"))
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 0)
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .accessibilityHidden(true)
                 }
                 .font(.callout.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.primary)
                 .padding(.horizontal, 8)
-                .frame(minHeight: 28)
+                .frame(minHeight: 32)
             }
+            .focused($focus, equals: .center)
+        }
+        .defaultFocus($focus, enteredActions ? nil : .header)
+        .onChange(of: focus) { newFocus in
+            if let newFocus, newFocus != .header { enteredActions = true }
         }
         .buttonStyle(OverviewButtonStyle())
-        .padding(12)
-        .frame(width: 360)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 376)
         .fixedSize(horizontal: false, vertical: true)
+        .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.locale, Locale(identifier: model.english ? "en" : "zh-Hans"))
     }
 
+    @ViewBuilder
+    private var focusAnchor: some View {
+        // Start at the heading, then keep the key loop on the actions.
+        if #available(macOS 14, *) {
+            header
+                .focusable(!enteredActions)
+                .focused($focus, equals: .header)
+                .focusEffectDisabled()
+        } else {
+            header
+                .focusable(!enteredActions)
+                .focused($focus, equals: .header)
+        }
+    }
+
     private var header: some View {
-        HStack(alignment: .center) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30)
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
             Text("Pass")
-                .font(.title2.weight(.semibold))
+                .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(model.text("今日新增", "Added Today"))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 if let today = model.days.last, Calendar.current.isDateInToday(today.day) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(today.tokens, format: .number)
                             .font(.callout.weight(.semibold).monospacedDigit())
                         Text("tokens")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     }
                 } else {
                     Text("—")
@@ -73,21 +109,20 @@ struct QuickOverview: View {
             .accessibilityElement(children: .combine)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
     }
 
     private func session(_ row: DashboardRow) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 11) {
             Image(nsImage: ProviderIcon.image(for: row.provider))
                 .resizable()
                 .scaledToFit()
                 .frame(width: 28, height: 28)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.displayTitle)
+                    .font(.callout.weight(.semibold))
                     .truncationMode(.tail)
                 HStack(spacing: 4) {
                     Text(row.provider).fixedSize()
@@ -101,8 +136,8 @@ struct QuickOverview: View {
                             .fixedSize()
                     }
                 }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .font(.caption)
+                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,8 +145,8 @@ struct QuickOverview: View {
             usage(row)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(minHeight: 48)
+        .padding(.vertical, 8)
+        .frame(minHeight: 50)
     }
 
     private func usage(_ row: DashboardRow) -> some View {
@@ -121,16 +156,16 @@ struct QuickOverview: View {
                 let tint: Color = ratio >= 0.95 ? .red : ratio >= 0.8 ? .orange : .accentColor
 
                 Text(ratio, format: .percent.precision(.fractionLength(0)))
-                    .foregroundStyle(ratio >= 0.8 ? tint : Color.primary)
+                    .foregroundStyle(.primary)
 
                 Capsule()
-                    .fill(Color.primary.opacity(0.12))
+                    .fill(Color.primary.opacity(0.16))
                     .overlay(alignment: .leading) {
                         Capsule()
                             .fill(tint)
                             .frame(width: 54 * min(ratio, 1))
                     }
-                    .frame(width: 54, height: 3)
+                    .frame(width: 54, height: 4)
                     .accessibilityHidden(true)
             } else {
                 Text("—")

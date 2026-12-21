@@ -8,10 +8,23 @@ struct DashboardRow: Identifiable, Equatable {
     let favorite, pinned, ignored, busy, completed, needsAttention: Bool
     let samples: [UsagePoint]
     let history, links: [String]
+    var displayTitle: String {
+        let prefix = "续 · "
+        var display = title[...]
+        while display.hasPrefix(prefix + prefix) {
+            display = display.dropFirst(prefix.count)
+        }
+        return String(display)
+    }
+
     var stepCount: Int? = nil
+    var reviewID: UUID? = nil
+    var locked = false
+    var sendingBlocked: Bool { busy || locked || reviewID != nil }
 }
 
-enum DashboardAction {
+enum DashboardAction: Equatable {
+    case reviewDelivery(UUID)
     case favorite, pin, ignore, immediate, resume, settings, refresh, update, language, shortcut, clearHistory
 }
 
@@ -60,7 +73,9 @@ final class DashboardModel: ObservableObject {
         let entries = coordinator.history.map(translated)
         if entries != history { history = entries }
         let newRows = zip(keys, sessions).map { key, t -> DashboardRow in
-            let phase = deliveries.pending(for: key, file: t.filePath)?.phase
+            let delivery = deliveries.pending(for: key, file: t.filePath)
+            let phase = delivery?.phase
+            let review = phase == .uncertain || phase == .failed
             let done = t.handoffDone || t.createdThread
             let ignored = coordinator.reminder(key) == .ignore
             let status: String
@@ -77,11 +92,12 @@ final class DashboardModel: ObservableObject {
                 model: t.model, status: status, used: t.used, window: t.window, total: t.totalTokens,
                 requests: t.requests, compactions: t.compactions, activity: t.lastActivity,
                 favorite: insights.isFavorite(key), pinned: insights.isPinned(key), ignored: ignored,
-                busy: locked || t.triggering || phase != nil, completed: done,
-                needsAttention: phase == .failed || phase == .uncertain ||
+                busy: t.triggering || phase == .waiting || phase == .received, completed: done,
+                needsAttention: review ||
                     (!ignored && !done && phase == nil && !t.triggering && TriggerRules.matches(t)),
                 samples: insights.samples(for: key), history: entries.filter { $0.contains(identifier) },
-                links: relations[key] ?? [], stepCount: t.stepCount)
+                links: relations[key] ?? [], stepCount: t.stepCount,
+                reviewID: review ? delivery?.id : nil, locked: locked || phase == .started)
         }
         if rows != newRows { rows = newRows }
     }

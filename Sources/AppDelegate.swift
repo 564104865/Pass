@@ -214,6 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .ignore:
                 if coordinator.reminder(key) == .ignore { coordinator.clear(key) }
                 else { coordinator.postpone(key, session: t, choice: .ignore) }
+            case .reviewDelivery(let id):
+                guard !t.triggering, let pending = deliveries.pending(for: key, file: t.filePath),
+                      pending.id == id, pending.phase == .uncertain || pending.phase == .failed,
+                      let source = deliveries.first(where: { $0.value.id == id })?.key else { return }
+                confirmClearDelivery(source)
             case .immediate, .resume:
                 guard !isPrompting, !t.triggering, deliveries.pending(for: key, file: t.filePath) == nil, NSApp.modalWindow == nil else {
                     model.notice = model.text("正在处理交接，请稍后再试。", "A handoff is pending.")
@@ -1111,16 +1116,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func clearDelivery(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String, let entry = deliveries[key],
+        guard let key = sender.representedObject as? String else { return }
+        confirmClearDelivery(key)
+    }
+
+    private func confirmClearDelivery(_ key: String) {
+        guard let entry = deliveries[key], NSApp.modalWindow == nil,
               !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
               !isPrompting else { return }
         isPrompting = true
         defer { isPrompting = false }
         let alert = NSAlert()
-        alert.messageText = "解除防重复发送？"
-        alert.informativeText = "请先确认 Codex 没有待执行的交接。解除后原排队消息仍可能送达。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "解除")
+        let model = dashboard.model
+        alert.messageText = model.text("确认解除防重复发送？", "Remove duplicate protection?")
+        alert.informativeText = model.text(
+            "请先在 Codex 检查交接是否已执行或仍在排队。原消息可能稍后送达。解除只会停止跟踪并恢复按钮，不会重新发送。",
+            "Check Codex for queued or completed work first. The original message may still arrive. Removing protection stops tracking and restores the controls without resending.")
+        alert.addButton(withTitle: model.text("取消", "Cancel"))
+        alert.addButton(withTitle: model.text("解除保护", "Remove Protection"))
         guard alert.runModal() == .alertSecondButtonReturn, deliveries[key]?.id == entry.id else { return }
         deliveries.removeValue(forKey: key)
         coordinator.record(key, "手动解除防重")

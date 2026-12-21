@@ -394,7 +394,7 @@ struct DashboardView: View {
                                 Text("·")
                                 Text(row.activity, format: .relative(presentation: .numeric, unitsStyle: .abbreviated)).fixedSize()
                             }
-                            if row.busy { Text("·  " + row.status) }
+                            if row.busy || row.reviewID != nil { Text("·  " + row.status) }
                         }.font(.system(size: 12)).foregroundColor(muted).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -405,8 +405,8 @@ struct DashboardView: View {
                 .padding(.horizontal, 19).frame(height: 70).contentShape(Rectangle())
             }
             .accessibilityValue(open ? tr("Expanded","已展开") : tr("Collapsed","已收起"))
-            .modifier(HoverWash(radius: 14))
-            .help(sessionTitle(row) + " · " + row.status)
+            .modifier(HoverWash(radius: 12, enabled: !open))
+            .accessibilityHint(row.status)
             .contextMenu {
                 actions(row)
                 Divider()
@@ -425,6 +425,7 @@ struct DashboardView: View {
         .overlay(alignment: .bottom) {
             if !open { line.frame(height: 1).padding(.leading, 68).padding(.trailing, 14) }
         }
+        .padding(.vertical, open ? 9 : 0)
     }
 
     @ViewBuilder private func meter(_ row: DashboardRow) -> some View {
@@ -492,21 +493,31 @@ struct DashboardView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().passPointer()
                 .tint(muted).help(tr("Session actions","会话操作"))
                 Spacer(minLength: 0)
-                if row.busy { ProgressView().controlSize(.small) }
-                if !isAntigravity(row) {
-                    Button { sendSessionAction(.resume, id: row.id) } label: {
-                        Text(tr("Resume", "续接")).frame(width: 78, height: 33)
-                            .background(dark ? .white.opacity(0.1) : Color.white, in: RoundedRectangle(cornerRadius: 9))
-                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.12)))
-                    }.disabled(row.busy)
+                if let id = row.reviewID {
+                    Button { model.send(.reviewDelivery(id), row.id) } label: {
+                        Label(tr("Review delivery", "核对交接"), systemImage: "checklist")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(blue)
+                            .padding(.horizontal, 14).frame(height: 33)
+                            .background(blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                    }.disabled(row.locked || row.busy)
+                } else {
+                    if row.busy { ProgressView().controlSize(.small) }
+                    if !isAntigravity(row) {
+                        Button { sendSessionAction(.resume, id: row.id) } label: {
+                            Text(tr("Resume", "续接")).frame(width: 78, height: 33)
+                                .background(dark ? .white.opacity(0.1) : Color.white, in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.12)))
+                        }.disabled(row.sendingBlocked)
+                    }
+                    Button { sendSessionAction(.immediate, id: row.id) } label: {
+                        Label(isAntigravity(row) ? tr("Copy instructions","复制交接指令") : tr("Handoff now","立即交接"),
+                              systemImage: isAntigravity(row) ? "doc.on.doc" : "arrow.right.circle")
+                            .font(.system(size: 13, weight: .medium)).foregroundColor(.white)
+                            .padding(.horizontal, 15).frame(height: 33)
+                            .background(Color(rgb: 0x286cf4), in: RoundedRectangle(cornerRadius: 9))
+                    }.disabled(row.sendingBlocked)
                 }
-                Button { sendSessionAction(.immediate, id: row.id) } label: {
-                    Label(isAntigravity(row) ? tr("Copy instructions","复制交接指令") : tr("Handoff now","立即交接"),
-                          systemImage: isAntigravity(row) ? "doc.on.doc" : "arrow.right.circle")
-                        .font(.system(size: 13, weight: .medium)).foregroundColor(.white)
-                        .padding(.horizontal, 15).frame(height: 33)
-                        .background(Color(rgb: 0x286cf4), in: RoundedRectangle(cornerRadius: 9))
-                }.disabled(row.busy)
             }
         }.padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 15)
     }
@@ -595,7 +606,7 @@ struct DashboardView: View {
     }
 
     private func sendSessionAction(_ action: DashboardAction, id: DashboardRow.ID) {
-        guard let row = model.rows.first(where: { $0.id == id }), !row.busy else { return }
+        guard let row = model.rows.first(where: { $0.id == id }), !row.sendingBlocked else { return }
         model.send(action, id)
     }
 
@@ -724,7 +735,7 @@ struct DashboardView: View {
     }
 
     private func sessionTitle(_ row: DashboardRow) -> String {
-        row.title.isEmpty ? tr("Untitled Session", "未命名会话") : row.title
+        row.title.isEmpty ? tr("Untitled Session", "未命名会话") : row.displayTitle
     }
 
     private func tr(_ english: String, _ chinese: String) -> String {
@@ -754,12 +765,13 @@ private struct SidebarMaterial: NSViewRepresentable {
 
 private struct HoverWash: ViewModifier {
     var radius: CGFloat = 9
+    var enabled = true
     @State private var hovered = false
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     func body(content: Content) -> some View {
         content
-            .background(Color.primary.opacity(hovered ? 0.055 : 0), in: RoundedRectangle(cornerRadius: radius))
+            .background(Color.primary.opacity(enabled && hovered ? 0.055 : 0), in: RoundedRectangle(cornerRadius: radius))
             .onHover { hovered = $0 }
             .animation(reduced ? nil : .easeOut(duration: 0.12), value: hovered)
     }

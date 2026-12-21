@@ -47,11 +47,49 @@ final class DashboardModelTests: XCTestCase {
         XCTAssertEqual(model.rows.first?.status, "本轮完成")
     }
 
+    func testUnconfirmedDeliveryStopsSpinnerForBothSessions() throws {
+        var delivery = PendingDelivery(file: UUID().uuidString, offset: 0, message: "test")
+        delivery.destinationToken = HandoffCoordinator.token(key)
+        XCTAssertEqual(delivery.poll(), .uncertain)
+        for source in [key, "codex:other"] {
+            reload(deliveries: [source: delivery])
+            XCTAssertTrue(model.rows[0].needsAttention)
+            XCTAssertFalse(model.rows[0].busy)
+            XCTAssertTrue(model.rows[0].sendingBlocked)
+            XCTAssertEqual(model.rows[0].reviewID, delivery.id)
+        }
+    }
+
+    func testFailedDeliveryRequiresReviewUntilRemoved() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var delivery = PendingDelivery(file: file.path, offset: 0, message: "continue")
+        let events = [
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+            #"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
+        ]
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: Data((events.joined(separator: "\n") + "\n").utf8))
+        try handle.close()
+        XCTAssertEqual(delivery.poll(), .failed)
+        reload(deliveries: [key: delivery])
+        XCTAssertTrue(model.rows[0].sendingBlocked)
+        XCTAssertFalse(model.rows[0].busy)
+        XCTAssertEqual(model.rows[0].reviewID, delivery.id)
+        reload()
+        XCTAssertNil(model.rows[0].reviewID)
+        XCTAssertFalse(model.rows[0].sendingBlocked)
+    }
+
     func testDeliveryAndModalLockDisableSending() {
         reload(locked: true)
-        XCTAssertTrue(model.rows[0].busy)
+        XCTAssertFalse(model.rows[0].busy)
+        XCTAssertTrue(model.rows[0].sendingBlocked)
         reload(deliveries: [key: PendingDelivery(file: "fixture", offset: 0, message: "test")])
         XCTAssertTrue(model.rows[0].busy)
+        XCTAssertTrue(model.rows[0].sendingBlocked)
+        XCTAssertNil(model.rows[0].reviewID)
         XCTAssertEqual(model.rows[0].status, "Waiting for delivery")
         session.triggering = true
         reload()
