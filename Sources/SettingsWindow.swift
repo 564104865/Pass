@@ -50,14 +50,12 @@ extension AppDelegate {
 private enum SettingsPage: String, CaseIterable {
     case general, handoff, privacy, platforms
 
-    var identifier: NSToolbarItem.Identifier { .init(rawValue) }
-
-    var symbol: String {
+    var height: CGFloat {
         switch self {
-        case .general: return "gearshape"
-        case .handoff: return "arrow.left.arrow.right"
-        case .privacy: return "hand.raised"
-        case .platforms: return "square.grid.2x2"
+        case .general: return 300
+        case .handoff: return 505
+        case .privacy: return 330
+        case .platforms: return 356
         }
     }
 
@@ -220,13 +218,14 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
     private let english: Bool
     private let didClose: () -> Void
     private var hasBecomeKey = false
+    private let navigationID = NSToolbarItem.Identifier("SettingsNavigation")
 
     init(english: Bool, statusSources: [RingChoice], draft: SettingsDraft,
          save: @escaping (SettingsDraft, SettingsThreshold) -> Void, didClose: @escaping () -> Void) {
         self.english = english
         self.didClose = didClose
         model = SettingsModel(draft: draft, choices: statusSources)
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 650, height: 495),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 590, height: SettingsPage.general.height),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         title = english ? "Pass Settings" : "Pass 设置"
         titleVisibility = .hidden
@@ -235,11 +234,12 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
 
         let toolbar = NSToolbar(identifier: "PassSettings")
         toolbar.delegate = self
-        toolbar.displayMode = .iconAndLabel
-        toolbar.centeredItemIdentifiers = Set(toolbarDefaultItemIdentifiers(toolbar))
+        toolbar.displayMode = .iconOnly
+        toolbar.centeredItemIdentifiers = [navigationID]
+        toolbar.showsBaselineSeparator = false
         toolbarStyle = .unified
         self.toolbar = toolbar
-        toolbar.selectedItemIdentifier = SettingsPage.general.identifier
+        titlebarAppearsTransparent = true
 
         contentView = NSHostingView(rootView: SettingsForm(
             model: model, english: english,
@@ -251,7 +251,7 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
             },
             cancel: { [weak self] in self?.close() }
         ))
-        setContentSize(NSSize(width: 650, height: 495))
+        setContentSize(NSSize(width: 590, height: SettingsPage.general.height))
     }
 
     func updateRing(_ source: String, choices: [RingChoice]) {
@@ -270,39 +270,75 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [SettingsPage.general.identifier] + SettingsPage.allCases.dropFirst().flatMap {
-            [.space, .space, $0.identifier]
-        }
+        [navigationID]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        SettingsPage.allCases.map(\.identifier)
+        [navigationID]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard let page = SettingsPage(rawValue: identifier.rawValue) else { return nil }
+        guard identifier == navigationID else { return nil }
         let item = NSToolbarItem(itemIdentifier: identifier)
-        item.label = page.title(english: english)
-        item.image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: item.label)
-        item.target = self
-        item.action = #selector(activatePage(_:))
+        item.label = title
+        let control = NSHostingView(rootView: SettingsNavigation(model: model, english: english) { [weak self] page in
+            self?.makeFirstResponder(nil)
+            self?.selectPage(page)
+        })
+        control.setFrameSize(control.fittingSize)
+        item.view = control
         return item
     }
 
-    @objc private func activatePage(_ item: NSToolbarItem) {
-        guard let page = SettingsPage(rawValue: item.itemIdentifier.rawValue) else { return }
-        makeFirstResponder(nil)
-        selectPage(page)
-    }
-
     private func selectPage(_ page: SettingsPage) {
+        guard model.page != page else { return }
         model.page = page
-        toolbar?.selectedItemIdentifier = page.identifier
+        // Keep the navigation under the pointer as the page grows.
+        var next = frameRect(forContentRect: NSRect(x: 0, y: 0, width: 590, height: page.height))
+        next.origin = NSPoint(x: frame.minX, y: frame.maxY - next.height)
+        if let screen {
+            next.size.height = min(next.height, screen.visibleFrame.height)
+            next.origin.y = max(screen.visibleFrame.minY, frame.maxY - next.height)
+        }
+        setFrame(next, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+}
+
+private struct SettingsNavigation: View {
+    @ObservedObject var model: SettingsModel
+    let english: Bool
+    let select: (SettingsPage) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var selection
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(SettingsPage.allCases, id: \.self) { page in
+                let active = page == model.page
+                Button { select(page) } label: {
+                    Text(page.title(english: english))
+                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .foregroundStyle((scheme == .dark ? Color.white : Color.black)
+                            .opacity(active ? 0.95 : 0.65))
+                        .drawingGroup()
+                        .frame(width: english ? 86 : 68, height: 29)
+                        .background {
+                            if active {
+                                Capsule().fill(Color.white.opacity(scheme == .dark ? 0.16 : 0.94))
+                                    .matchedGeometryEffect(id: "selection", in: selection)
+                            }
+                        }
+                }
+                .buttonStyle(PassButtonStyle())
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .background(Color.primary.opacity(0.045), in: Capsule())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.page)
+        .fixedSize()
     }
 }
 
@@ -322,19 +358,20 @@ private struct SettingsForm: View {
     var body: some View {
         VStack(spacing: 0) {
             Group {
-                if model.page == .handoff {
+                if model.page == .handoff || model.page == .platforms {
                     ScrollView {
-                        handoff
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 12)
+                        Group {
+                            if model.page == .handoff { handoff } else { platforms }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
                     }
                 } else {
                     Form {
                         switch model.page {
                         case .general: general
                         case .privacy: privacy
-                        case .platforms: platforms
-                        case .handoff: EmptyView()
+                        case .platforms, .handoff: EmptyView()
                         }
                     }
                     .formStyle(.grouped)
@@ -607,26 +644,43 @@ private struct SettingsForm: View {
     }
 
     private var platforms: some View {
-        Section {
-            ForEach(SettingsDraft.providers, id: \.rawValue) { provider in
-                Toggle(isOn: providerEnabled(provider)) {
-                    Label {
-                        Text(provider.displayName)
-                    } icon: {
-                        Image(nsImage: ProviderIcon.image(for: provider.displayName))
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 21, height: 21)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(t("选择要监控的会话平台", "Choose which platforms to monitor"))
+                .font(.headline).padding(.leading, 4)
+            VStack(spacing: 0) {
+                ForEach(SettingsDraft.providers, id: \.rawValue) { provider in
+                    Toggle(isOn: providerEnabled(provider)) {
+                        HStack(spacing: 12) {
+                            Image(nsImage: ProviderIcon.image(for: provider.displayName))
+                                .resizable().scaledToFit().frame(width: 32, height: 32)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(provider.displayName).font(.body.weight(.medium))
+                                Text(capabilities(provider)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .passPointer()
+                    .frame(minHeight: 54)
                 }
-                .toggleStyle(.switch)
-                .passPointer()
             }
-        } header: {
-            Text(t("会话平台", "Session Platforms"))
-        } footer: {
-            Text(t("选择 Pass 要监控的平台。切换后点按「保存」生效。",
-                   "Choose which platforms Pass monitors. Click Save to apply your changes."))
+            .padding(.horizontal, 14).padding(.vertical, 4)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
+            Text(t("保存后生效。关闭监控不会删除原会话。", "Changes apply on save. Turning off monitoring keeps your sessions."))
+                .font(.caption).foregroundStyle(.secondary).padding(.leading, 4)
+        }
+    }
+
+    private func capabilities(_ provider: ProviderKind) -> String {
+        switch provider {
+        case .codex: return t("上下文用量、会话交接与投递跟踪", "Context usage, handoff and delivery tracking")
+        case .claude: return t("上下文用量与后台交接", "Context usage and background handoff")
+        case .workbuddy: return t("查看用量，打开客户端后手动发送", "View usage and send manually in WorkBuddy")
+        case .antigravity: return t("浏览会话，复制交接指令", "Browse sessions and copy handoff instructions")
+        case .zcode: return ""
         }
     }
 
