@@ -23,9 +23,9 @@ enum ProviderKind: String {
 
     var handoffDescription: String {
         switch self {
-        case .codex: return "全自动（排队交接指令并新建 Thread）"
-        case .claude: return "全自动（后台新建 Claude Code 会话）"
-        case .workbuddy: return "自动（打开新会话并预填交接指令）"
+        case .codex: return "通过 Codex 队列投递指令"
+        case .claude: return "通过 Claude Code 后台执行"
+        case .workbuddy: return "打开客户端，需手动发送"
         case .zcode: return "复制交接指令到剪贴板"
         }
     }
@@ -62,12 +62,43 @@ final class ThreadState {
     init(filePath: String) {
         self.filePath = filePath
     }
+
+    func detachedCopy() -> ThreadState {
+        let copy = ThreadState(filePath: filePath)
+        copy.provider = provider
+        copy.threadId = threadId
+        copy.originator = originator
+        copy.sourceIsDict = sourceIsDict
+        copy.parentId = parentId
+        copy.isDesktopMain = isDesktopMain
+        copy.isSidechain = isSidechain
+        copy.cwd = cwd
+        copy.model = model
+        copy.window = window
+        copy.used = used
+        copy.totalTokens = totalTokens
+        copy.requests = requests
+        copy.compactions = compactions
+        copy.lastEvent = lastEvent
+        copy.lastAssistant = lastAssistant
+        copy.users = users
+        copy.customTitle = customTitle
+        copy.createdThread = createdThread
+        copy.lastActivity = lastActivity
+        copy.handoffDone = handoffDone
+        copy.snoozeUntilPct = snoozeUntilPct
+        copy.snoozeUntilTotal = snoozeUntilTotal
+        copy.triggeredAt = triggeredAt
+        copy.triggering = triggering
+        return copy
+    }
 }
 
 private struct FileCursor {
     var offset: UInt64 = 0
     var size: UInt64 = 0
     var mtime: Date = Date.distantPast
+    var needsHeadMeta = false
 }
 
 final class RolloutMonitor {
@@ -83,12 +114,16 @@ final class RolloutMonitor {
     private var states: [String: ThreadState] = [:]
     private var titles: [String: String] = [:]
     private var indexMtime: Date = Date.distantPast
-    private var subagentParents: [String: Date] = [:]
     private var lastCleanup: Date = Date.distantPast
     private var fseventStream: FSEventStreamRef?
+    private let fractionalISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private let isoFormatter = ISO8601DateFormatter()
 
-    // Snapshot handed to the main thread.
-    private(set) var snapshot: [ThreadState] = []
+    // Register and invoke the update handler on the main thread.
     var onUpdate: (([ThreadState]) -> Void)?
 
     // Coalescing: at most one reload queued/running and one UI refresh scheduled,
@@ -96,20 +131,39 @@ final class RolloutMonitor {
     private let stateLock = NSLock()
     private var reloadPending = false
     private var updateScheduled = false
-    private var pendingSnapshot: [ThreadState]? = nil
+    // Published copies are read-only within the monitor. Each consumer gets its own copy.
+    private var publishedSnapshot: [ThreadState] = []
+    private var publishedTitles: [String: String] = [:]
+    private var publishedSubagentParents: [String: Date] = [:]
 
-    private init() {
+    var snapshot: [ThreadState] {
+        let published = stateLock.withLock { publishedSnapshot }
+        return published.map { $0.detachedCopy() }
+    }
+
+    private convenience init() {
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser
+        let codexHome: URL
         if let custom = env["CODEX_HOME"], !custom.isEmpty {
             codexHome = URL(fileURLWithPath: custom)
         } else {
             codexHome = home.appendingPathComponent(".codex")
         }
+        self.init(
+            codexHome: codexHome,
+            claudeProjectsDir: home.appendingPathComponent(".claude/projects"),
+            workbuddyProjectsDir: home.appendingPathComponent(".workbuddy-ai/projects")
+        )
+    }
+
+    init(codexHome: URL, claudeProjectsDir: URL, workbuddyProjectsDir: URL) {
+        self.codexHome = codexHome
         sessionsDir = codexHome.appendingPathComponent("sessions")
-        claudeProjectsDir = home.appendingPathComponent(".claude/projects")
-        workbuddyProjectsDir = home.appendingPathComponent(".workbuddy-ai/projects")
+        self.claudeProjectsDir = claudeProjectsDir
+        self.workbuddyProjectsDir = workbuddyProjectsDir
         loadTitles()
+        publishedTitles = titles
     }
 
     func start() {
@@ -171,10 +225,8 @@ final class RolloutMonitor {
     }
 
     func reloadSync() -> [ThreadState] {
-        queue.sync {
-            reloadLocked()
-            return snapshot
-        }
+        let published = queue.sync { reloadLocked() }
+        return published.map { $0.detachedCopy() }
     }
 
     private func loadTitles() {
@@ -182,7 +234,6 @@ final class RolloutMonitor {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: idx.path),
               let m = attrs[.modificationDate] as? Date else { return }
         if m == indexMtime { return }
-        indexMtime = m
         guard let data = try? Data(contentsOf: idx),
               let text = String(data: data, encoding: .utf8) else { return }
         var map: [String: String] = [:]
@@ -194,16 +245,18 @@ final class RolloutMonitor {
             map[id] = name
         }
         titles = map
+        indexMtime = m
     }
 
     func title(for threadId: String) -> String {
-        titles[threadId] ?? ""
+        stateLock.withLock { publishedTitles[threadId] ?? "" }
     }
 
-    private func reloadLocked() {
+    @discardableResult
+    private func reloadLocked() -> [ThreadState] {
         loadTitles()
         let now = Date()
-        scanCodex(now: now)
+        let subagentParents = scanCodex(now: now)
         scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now)
         scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now)
 
@@ -216,34 +269,36 @@ final class RolloutMonitor {
             }
         }
 
-        snapshot = states.values.filter { s in
+        let snap = states.values.lazy.filter { s in
             if s.provider == .codex {
                 return (s.originator == "Codex Desktop" || s.originator == "pass") && !s.sourceIsDict
             }
             return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
-        }
-        let snap = snapshot
+        }.map { $0.detachedCopy() }
+        let published = Array(snap)
         stateLock.lock()
-        pendingSnapshot = snap
+        publishedSnapshot = published
+        publishedTitles = titles
+        publishedSubagentParents = subagentParents
         let needSchedule = !updateScheduled
         if needSchedule { updateScheduled = true }
         stateLock.unlock()
         if needSchedule {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.stateLock.lock()
-                let s = self.pendingSnapshot
-                self.pendingSnapshot = nil
-                self.updateScheduled = false
-                self.stateLock.unlock()
-                if let s = s { self.onUpdate?(s) }
+                let published = self.stateLock.withLock {
+                    self.updateScheduled = false
+                    return self.publishedSnapshot
+                }
+                self.onUpdate?(published.map { $0.detachedCopy() })
             }
         }
+        return published
     }
 
     // MARK: - Codex (nested sessions/YYYY/MM/DD/*.jsonl)
 
-    private func scanCodex(now: Date) {
+    private func scanCodex(now: Date) -> [String: Date] {
         var recentDirs: [URL] = []
         let cal = Calendar.current
         for off in 0...2 {
@@ -271,14 +326,16 @@ final class RolloutMonitor {
                 if now.timeIntervalSince(mtime) > 24 * 3600 { continue }
 
                 var cursor = cursors[path] ?? FileCursor()
-                var state = states[path] ?? ThreadState(filePath: path)
-                if size < cursor.offset {
+                let state: ThreadState
+                if let existing = states[path], size >= max(cursor.size, cursor.offset) {
+                    state = existing
+                } else {
                     // File was truncated or replaced.
                     cursor = FileCursor()
                     state = ThreadState(filePath: path)
                 }
-                if size != cursor.size || mtime != cursor.mtime || state.threadId.isEmpty {
-                    parseNewLines(url: url, state: state, cursor: &cursor)
+                if (size != cursor.size || mtime != cursor.mtime),
+                   parseNewLines(url: url, state: state, cursor: &cursor) {
                     cursor.size = size
                     cursor.mtime = mtime
                     cursors[path] = cursor
@@ -295,17 +352,22 @@ final class RolloutMonitor {
                 }
             }
         }
-        subagentParents = activeSubagentParents
+        return activeSubagentParents
     }
 
     // MARK: - Claude Code / WorkBuddy (flat <projects>/<project>/<session>.jsonl)
 
     private func scanProjectDir(provider: ProviderKind, root: URL, now: Date) {
         let fm = FileManager.default
-        guard let projects = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+        guard let projects = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return }
         for proj in projects {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: proj.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let values = try? proj.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isDirectory != true {
+                // Preserve linked project directories.
+                var isDir: ObjCBool = false
+                guard values?.isSymbolicLink == true,
+                      fm.fileExists(atPath: proj.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            }
             guard let files = try? fm.contentsOfDirectory(at: proj, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
             for url in files where url.pathExtension == "jsonl" {
                 let path = url.path
@@ -322,28 +384,28 @@ final class RolloutMonitor {
                 }
                 var cursor = cursors[path] ?? FileCursor()
                 var state = states[path] ?? freshState()
-                if state.provider != provider { state = freshState(); cursor = FileCursor() }
-                if size < cursor.offset {
+                if state.provider != provider || size < max(cursor.size, cursor.offset) {
                     cursor = FileCursor()
                     state = freshState()
                 }
                 if cursor.offset == 0 && size > 4_000_000 {
                     // Large session logs: only read the tail on first load (keeps startup fast; current context lives at the end).
                     cursor.offset = size - 2_000_000
+                    cursor.needsHeadMeta = true
                 }
-                if size != cursor.size || mtime != cursor.mtime || state.used == 0 {
-                    parseNewLines(url: url, state: state, cursor: &cursor)
+                if size != cursor.size || mtime != cursor.mtime {
+                    guard parseNewLines(url: url, state: state, cursor: &cursor) else { continue }
                     cursor.size = size
                     cursor.mtime = mtime
-                    cursors[path] = cursor
-                    states[path] = state
                 }
                 if state.lastActivity == Date.distantPast {
                     state.lastActivity = mtime
                 }
-                if state.customTitle.isEmpty {
-                    loadHeadMeta(url: url, state: state)
+                if cursor.needsHeadMeta {
+                    cursor.needsHeadMeta = state.customTitle.isEmpty && !loadHeadMeta(url: url, state: state)
                 }
+                cursors[path] = cursor
+                states[path] = state
                 if !state.customTitle.isEmpty && titles[state.threadId] == nil {
                     titles[state.threadId] = state.customTitle
                 }
@@ -353,49 +415,51 @@ final class RolloutMonitor {
 
     /// Reads only the first 256 KB to recover title metadata that lives at the top of the log
     /// (needed when the initial cursor starts from the tail of a very large file).
-    private func loadHeadMeta(url: URL, state: ThreadState) {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return }
+    private func loadHeadMeta(url: URL, state: ThreadState) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
-        guard let data = try? fh.read(upToCount: 262_144), !data.isEmpty else { return }
-        let lines = data.split(separator: 0x0A)
-        for slice in lines.dropLast() {
+        guard let data = try? fh.read(upToCount: 262_144) else { return false }
+        guard let lastNewline = data.lastIndex(of: 0x0A) else { return true }
+        for slice in data[..<lastNewline].split(separator: 0x0A) {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(slice)) as? [String: Any] else { continue }
             if state.provider == .workbuddy, (obj["type"] as? String) == "ai-title", let t = obj["aiTitle"] as? String, !t.isEmpty {
                 state.customTitle = t
                 titles[state.threadId] = t
-                return
+                return true
             }
             if state.provider == .claude, (obj["type"] as? String) == "user", (obj["isSidechain"] as? Bool) != true, (obj["isMeta"] as? Bool) != true {
                 let t = claudeText(obj["message"]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty && !t.hasPrefix("<") && !t.hasPrefix("[Request interrupted") && !t.hasPrefix("Caveat:") {
                     state.customTitle = String(t.prefix(40))
                     titles[state.threadId] = state.customTitle
-                    return
+                    return true
                 }
             }
         }
+        return true
     }
 
     // MARK: - Line parsing
 
-    private func parseNewLines(url: URL, state: ThreadState, cursor: inout FileCursor) {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return }
+    private func parseNewLines(url: URL, state: ThreadState, cursor: inout FileCursor) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
         do {
             try fh.seek(toOffset: cursor.offset)
-        } catch { return }
-        guard let data = try? fh.readToEnd() else { return }
-        guard !data.isEmpty else { return }
+        } catch { return false }
+        let data: Data
+        do {
+            guard let bytes = try fh.readToEnd() else { return true }
+            data = bytes
+        } catch { return false }
         // Process only complete lines; leave partial trailing line for next read.
         let lastNewline = data.lastIndex(of: 0x0A)
-        guard let lastNL = lastNewline else { return }
+        guard let lastNL = lastNewline else { return true }
         let processLen = data.distance(from: data.startIndex, to: lastNL) + 1
         let chunk = data.prefix(processLen)
         let lines = chunk.split(separator: 0x0A)
         for lineSlice in lines {
-            let lineData = Data(lineSlice)
-            guard !lineData.isEmpty else { continue }
-            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(lineSlice)) as? [String: Any] else { continue }
             switch state.provider {
             case .codex: applyCodex(obj: obj, to: state)
             case .claude: applyClaude(obj: obj, to: state)
@@ -404,6 +468,7 @@ final class RolloutMonitor {
             }
         }
         cursor.offset += UInt64(processLen)
+        return true
     }
 
     // MARK: Codex parser
@@ -474,8 +539,7 @@ final class RolloutMonitor {
             }
         case "response_item":
             guard let ptype = payload["type"] as? String else { return }
-            if ptype == "message" {
-                let role = payload["role"] as? String ?? ""
+            if ptype == "message", let role = payload["role"] as? String, role == "assistant" || role == "user" {
                 let text = extractText(payload["content"])
                 if role == "assistant" {
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -535,7 +599,7 @@ final class RolloutMonitor {
             state.lastEvent = "task_started"
         case "assistant":
             let msg = obj["message"] as? [String: Any] ?? [:]
-            if let m = msg["model"] as? String, !m.isEmpty {
+            if let m = msg["model"] as? String, !m.isEmpty, m != state.model {
                 state.model = m
                 state.window = RolloutMonitor.windowForClaude(model: m)
             }
@@ -616,10 +680,9 @@ final class RolloutMonitor {
             if let sid = obj["sessionId"] as? String, !sid.isEmpty { state.threadId = sid }
         case "message":
             let role = obj["role"] as? String ?? ""
-            let text = wbText(obj["content"])
             if role == "assistant" {
                 let pd = obj["providerData"] as? [String: Any] ?? [:]
-                if let m = pd["model"] as? String, !m.isEmpty {
+                if let m = pd["model"] as? String, !m.isEmpty, m != state.model {
                     state.model = m
                     state.window = RolloutMonitor.windowForWorkBuddy(model: m)
                 }
@@ -628,12 +691,13 @@ final class RolloutMonitor {
                     if let tt = ru["total_tokens"] as? Int { state.totalTokens += tt }
                     state.requests += 1
                 }
+                let text = wbText(obj["content"])
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     state.lastAssistant = text
                 }
                 state.lastEvent = "task_complete"
             } else if role == "user" {
-                let t = cleanWBUserText(text)
+                let t = cleanWBUserText(wbText(obj["content"]))
                 guard !t.isEmpty else { return }
                 state.users.append(String(t.prefix(400)))
                 if state.users.count > 5 { state.users.removeFirst(state.users.count - 5) }
@@ -676,15 +740,11 @@ final class RolloutMonitor {
     }
 
     private func parseISO(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        fractionalISOFormatter.date(from: s) ?? isoFormatter.date(from: s)
     }
 
     func isSubagentActive(parentId: String) -> Bool {
-        guard let t = subagentParents[parentId] else { return false }
+        guard let t = stateLock.withLock({ publishedSubagentParents[parentId] }) else { return false }
         return Date().timeIntervalSince(t) < 150
     }
 }

@@ -1,0 +1,10 @@
+/Pass
+.build/
+.swiftpm/
+.omo/
+.DS_Store
+*.log
+*.jsonl
+*.sqlite*
+*.app/
+.env*
