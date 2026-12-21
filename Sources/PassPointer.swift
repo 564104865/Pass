@@ -46,3 +46,10 @@ struct PassButtonStyle: ButtonStyle {
             .passPointer()
     }
 }
+
+extension View {
+    @ViewBuilder func quietFocus() -> some View {
+        if #available(macOS 14, *) { focusEffectDisabled() }
+        else { self }
+    }
+}

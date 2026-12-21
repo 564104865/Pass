@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var nextCheck = Date.distantPast
     private let logLock = NSLock()
     private let daily = DailyUsage()
-    private let overview = NSPopover()
+    private lazy var overview = OverviewPanel()
     private var disabled = Set<String>()
 
     func applyProviderSettings() {
@@ -154,8 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func statusClicked() {
         let event = NSApp.currentEvent
         let options = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
-        if overview.isShown {
-            overview.performClose(nil)
+        if overview.isVisible {
+            overview.dismiss()
             if !options { return }
         }
         if options { showOptions() } else { showOverview() }
@@ -164,14 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showOverview() {
         guard let button = statusItem.button, NSApp.modalWindow == nil else { return }
         reloadDashboard(force: true)
-        overview.behavior = .transient
-        overview.contentViewController = NSHostingController(rootView: QuickOverview(model: dashboard.model) { [weak self] id in
+        let view = QuickOverview(model: dashboard.model) { [weak self] id in
             guard let self else { return }
-            self.overview.performClose(nil)
+            self.overview.dismiss()
             self.openDashboard()
             DispatchQueue.main.async { self.dashboard.model.focusID = id }
-        })
-        overview.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        overview.show(view, below: button)
         monitor.reload()
     }
 
@@ -180,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleDashboardRefresh() {
-        guard dashboard.visible || overview.isShown, !dashboardRefreshPending else { return }
+        guard dashboard.visible || overview.isVisible, !dashboardRefreshPending else { return }
         dashboardRefreshPending = true
         DispatchQueue.main.async { [weak self] in
             self?.dashboardRefreshPending = false
@@ -189,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func reloadDashboard(force: Bool = false) {
-        guard force || dashboard.visible || overview.isShown else { return }
+        guard force || dashboard.visible || overview.isVisible else { return }
         let live = threads.filter { !$0.threadId.isEmpty && $0.provider != .zcode && !isArchived($0) }
         let sources: [(ProviderKind, URL?)] = [(.codex, monitor.sessionsDir), (.claude, monitor.claudeProjectsDir),
             (.workbuddy, monitor.workbuddyProjectsDir), (.antigravity, monitor.antigravityDB)]
@@ -254,11 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showOptions(sourceOnly: Bool = false) {
         guard let button = statusItem.button else { return }
-        overview.performClose(nil)
+        if overview.isVisible { overview.dismiss() }
         let menu = sourceOnly ? ringMenu() : NSMenu()
         menu.autoenablesItems = false
         if !sourceOnly { populateOptions(menu) }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 3 : button.bounds.minY - 3), in: button)
+        // AppKit anchors the first row below the menu bar, including on notched displays.
+        statusItem.menu = menu
+        defer { statusItem.menu = nil }
+        button.performClick(nil)
     }
 
     private func populateOptions(_ menu: NSMenu) {

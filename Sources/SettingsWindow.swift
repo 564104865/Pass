@@ -219,6 +219,7 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
     private let model: SettingsModel
     private let english: Bool
     private let didClose: () -> Void
+    private var hasBecomeKey = false
 
     init(english: Bool, statusSources: [RingChoice], draft: SettingsDraft,
          save: @escaping (SettingsDraft, SettingsThreshold) -> Void, didClose: @escaping () -> Void) {
@@ -235,11 +236,8 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
         let toolbar = NSToolbar(identifier: "PassSettings")
         toolbar.delegate = self
         toolbar.displayMode = .iconAndLabel
-        if #available(macOS 26, *) {
-            toolbarStyle = .unified
-        } else {
-            toolbarStyle = .preference
-        }
+        toolbar.centeredItemIdentifiers = Set(toolbarDefaultItemIdentifiers(toolbar))
+        toolbarStyle = .unified
         self.toolbar = toolbar
         toolbar.selectedItemIdentifier = SettingsPage.general.identifier
 
@@ -265,8 +263,16 @@ private final class PassSettingsWindow: NSWindow, NSToolbarDelegate, NSWindowDel
         didClose()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard !hasBecomeKey else { return }
+        hasBecomeKey = true
+        makeFirstResponder(nil)
+    }
+
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace] + toolbarSelectableItemIdentifiers(toolbar) + [.flexibleSpace]
+        [SettingsPage.general.identifier] + SettingsPage.allCases.dropFirst().flatMap {
+            [.space, .space, $0.identifier]
+        }
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {

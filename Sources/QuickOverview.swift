@@ -161,11 +161,3 @@ private struct OverviewButtonHighlight: ViewModifier {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }
 }
-
-
-private extension View {
-    @ViewBuilder func quietFocus() -> some View {
-        if #available(macOS 14, *) { focusEffectDisabled() }
-        else { self }
-    }
-}

@@ -16,6 +16,7 @@ struct DashboardView: View {
     @AppStorage("librarySidebarHidden") private var collapsed = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var jump: String?
+    @FocusState private var sidebarFocused: Bool
     @FocusState private var searching: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -104,6 +105,9 @@ struct DashboardView: View {
                 .frame(width: 30, height: 28)
                 .contentShape(Rectangle())
         }
+        .focused($sidebarFocused)
+        .quietFocus()
+        .background(Color.primary.opacity(sidebarFocused ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 7))
         .modifier(HoverWash())
         .help(tr("Toggle sidebar (⌃⌘S)", "切换侧栏 (⌃⌘S)"))
         .accessibilityLabel(tr("Toggle sidebar", "切换侧栏"))
