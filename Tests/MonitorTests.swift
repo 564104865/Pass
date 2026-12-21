@@ -137,6 +137,87 @@ final class MonitorTests: XCTestCase {
         }
     }
 
+    func testTimestampKeepsLastParseableValueInFileOrder() throws {
+        let monitor = try makeMonitor()
+        let codex = try codexFile("timestamp-order", monitor: monitor)
+        let codexInitial = """
+        {"type":"session_meta","payload":{"id":"timestamp-order","originator":"Codex Desktop"}}
+        {"type":"event_msg","payload":{},"timestamp":"2026-01-02T03:04:06Z"}
+        {"type":"event_msg","payload":{},"timestamp":"2026-01-02T03:04:05Z"}
+        {"type":"event_msg","payload":{},"timestamp":"not-a-timestamp"}
+        """ + "\n"
+        try Data(codexInitial.utf8).write(to: codex)
+
+        let claudeDir = monitor.claudeProjectsDir.appendingPathComponent("timestamps")
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let claude = claudeDir.appendingPathComponent("order.jsonl")
+        let claudeInitial = """
+        {"type":"user","sessionId":"claude-order","timestamp":"2026-01-02T03:04:06Z","message":{"content":"fixture"}}
+        {"type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"model":"claude-test","usage":{"input_tokens":1}}}
+        {"type":"system","timestamp":"not-a-timestamp"}
+        """ + "\n"
+        try Data(claudeInitial.utf8).write(to: claude)
+
+        let initial = try isoDate("2026-01-02T03:04:05Z")
+        let states = monitor.reloadSync()
+        XCTAssertEqual(try XCTUnwrap(states.first { $0.provider == .codex }).lastActivity, initial)
+        XCTAssertEqual(try XCTUnwrap(states.first { $0.provider == .claude }).lastActivity, initial)
+
+        let appended = try isoDate("2026-01-02T03:04:04Z")
+        try append(#"{"type":"event_msg","payload":{},"timestamp":"2026-01-02T03:04:04Z"}"# + "\n"
+                   + #"{"type":"event_msg","payload":{},"timestamp":"still-invalid"}"# + "\n", to: codex)
+        try append(#"{"type":"system","timestamp":"2026-01-02T03:04:04Z"}"# + "\n"
+                   + #"{"type":"system","timestamp":"still-invalid"}"# + "\n", to: claude)
+        let appendedStates = monitor.reloadSync()
+        XCTAssertEqual(try XCTUnwrap(appendedStates.first { $0.provider == .codex }).lastActivity, appended)
+        XCTAssertEqual(try XCTUnwrap(appendedStates.first { $0.provider == .claude }).lastActivity, appended)
+    }
+
+    func testTimestampAppendsAcrossReadChunksAndPartialLines() throws {
+        let monitor = try makeMonitor()
+        let codex = try codexFile("timestamp-chunks", monitor: monitor)
+        let codexInitial = """
+        {"type":"session_meta","payload":{"id":"timestamp-chunks","originator":"Codex Desktop"}}
+        {"type":"event_msg","payload":{},"timestamp":"2026-01-02T03:04:05Z"}
+        """ + "\n"
+        try Data(codexInitial.utf8).write(to: codex)
+
+        let claudeDir = monitor.claudeProjectsDir.appendingPathComponent("timestamp-chunks")
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let claude = claudeDir.appendingPathComponent("chunks.jsonl")
+        let claudeInitial = """
+        {"type":"user","sessionId":"claude-chunks","timestamp":"2026-01-02T03:04:05Z","message":{"content":"fixture"}}
+        {"type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"model":"claude-test","usage":{"input_tokens":1}}}
+        """ + "\n"
+        try Data(claudeInitial.utf8).write(to: claude)
+
+        let initial = try isoDate("2026-01-02T03:04:05Z")
+        let states = monitor.reloadSync()
+        XCTAssertEqual(try XCTUnwrap(states.first { $0.provider == .codex }).lastActivity, initial)
+        XCTAssertEqual(try XCTUnwrap(states.first { $0.provider == .claude }).lastActivity, initial)
+
+        let appended = try isoDate("2026-01-02T03:06:07Z")
+        let codexAppend = paddedRecord(
+            #"{"type":"event_msg","payload":{},"timestamp":"2026-01-02T03:06:07Z"}"#,
+            count: 300_000
+        )
+        let claudeAppend = paddedRecord(
+            #"{"type":"system","timestamp":"2026-01-02T03:06:07Z"}"#,
+            count: 300_000
+        )
+        try append(codexAppend, to: codex)
+        try append(claudeAppend, to: claude)
+        let partialStates = monitor.reloadSync()
+        XCTAssertEqual(try XCTUnwrap(partialStates.first { $0.provider == .codex }).lastActivity, initial)
+        XCTAssertEqual(try XCTUnwrap(partialStates.first { $0.provider == .claude }).lastActivity, initial)
+
+        try append("\n", to: codex)
+        try append("\n", to: claude)
+        let completedStates = monitor.reloadSync()
+        XCTAssertEqual(try XCTUnwrap(completedStates.first { $0.provider == .codex }).lastActivity, appended)
+        XCTAssertEqual(try XCTUnwrap(completedStates.first { $0.provider == .claude }).lastActivity, appended)
+    }
+
     func testLargeProjectLogsAccumulateFromStartAndAcrossChunks() throws {
         try assertLargeProjectLogs(minimumBytes: 5_000_000)
     }
@@ -203,6 +284,10 @@ final class MonitorTests: XCTestCase {
     private func paddedRecord(_ record: String, count: Int) -> String {
         let body: Substring = record.dropLast()
         return body + #","padding":""# + String(repeating: "x", count: count) + "\"}"
+    }
+
+    private func isoDate(_ value: String) throws -> Date {
+        try XCTUnwrap(ISO8601DateFormatter().date(from: value))
     }
 
     func testTruncationReplacementAndRegrowthResetState() throws {
@@ -292,6 +377,37 @@ final class MonitorTests: XCTestCase {
         }
         wait(for: [update], timeout: 5)
         wait(for: [extraUpdate], timeout: 0.5)
+    }
+
+    func testCodexBurstIsScopedAndMixedEventsStillReconcile() throws {
+        let monitor = try makeMonitor()
+        let file = try codexFile("main", monitor: monitor)
+        let meta = #"{"type":"session_meta","payload":{"id":"main","originator":"Codex Desktop"}}"#
+        try Data((meta + "\n").utf8).write(to: file)
+        let project = monitor.claudeProjectsDir.appendingPathComponent("app")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let other = project.appendingPathComponent("session.jsonl")
+        let usage = #"{"type":"assistant","message":{"model":"claude-test","usage":{"input_tokens":10}}}"# + "\n"
+        try Data(usage.utf8).write(to: other)
+        let baseline = expectation(description: "baseline")
+        monitor.onUpdate = { _ in baseline.fulfill() }
+        _ = monitor.reloadSync()
+        wait(for: [baseline], timeout: 2)
+        defer { monitor.onUpdate = nil }
+        try append(usage, to: other)
+        for mixed in [false, true] {
+            let update = expectation(description: "coalesced events")
+            monitor.onUpdate = { states in
+                XCTAssertEqual(states.count, 2)
+                XCTAssertEqual(states.first { $0.provider == .codex }?.requests, mixed ? 2 : 1)
+                XCTAssertEqual(states.first { $0.provider == .claude }?.requests, mixed ? 2 : 1)
+                update.fulfill()
+            }
+            try append(#"{"type":"token_usage_record"}"# + "\n", to: file)
+            monitor.receiveFileEvents([(path: file.path, flags: 0)])
+            if mixed { monitor.receiveFileEvents([(path: other.path, flags: 0)]) }
+            wait(for: [update], timeout: 3)
+        }
     }
 
     private func makeMonitor() throws -> RolloutMonitor {

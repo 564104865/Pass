@@ -152,6 +152,8 @@ final class RolloutMonitor {
     private var scanHistoryForEvents = false
     private var eventReloadScheduled = false
     private var eventsPending = false
+    private var onlyCodexAppends = true
+    private var antigravitySessions: [ThreadState] = []
     private var lastCleanup: Date = Date.distantPast
     private var fseventStream: FSEventStreamRef?
     private let fractionalISOFormatter: ISO8601DateFormatter = {
@@ -296,24 +298,31 @@ final class RolloutMonitor {
         queue.async { [weak self] in self?.mergeFileEvents(events) }
     }
 
+    // Use the same root for FSEvents and enumeration, including /var aliases.
+    private var resolvedSessionsPath: String {
+        guard let resolved = realpath(sessionsDir.path, nil) else { return sessionsDir.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
     private func mergeFileEvents(_ events: [(path: String, flags: FSEventStreamEventFlags)]) {
         let configuredRoot = sessionsDir.standardizedFileURL.path
-        let resolvedRoot: String
-        if !disabled.contains("codex"), let resolved = realpath(configuredRoot, nil) {
-            resolvedRoot = String(cString: resolved)
-            free(resolved)
-        } else {
-            resolvedRoot = configuredRoot
-        }
+        let resolvedRoot = disabled.contains("codex") ? configuredRoot : resolvedSessionsPath
+        if disabled.contains("codex") { onlyCodexAppends = false }
         for (path, flags) in events where !disabled.contains("codex") {
             if flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 scanHistoryForEvents = true
             }
-            guard let root = [configuredRoot, resolvedRoot].first(where: { path == $0 || path.hasPrefix($0 + "/") }) else { continue }
+            guard let root = [configuredRoot, resolvedRoot].first(where: { path == $0 || path.hasPrefix($0 + "/") }) else {
+                onlyCodexAppends = false
+                continue
+            }
             if flags & UInt32(kFSEventStreamEventFlagItemIsDir) != 0 || path == root {
                 scanHistoryForEvents = true
             } else if path.hasSuffix(".jsonl") {
-                codexEventPaths.insert(sessionsDir.path + path.dropFirst(root.count))
+                codexEventPaths.insert(resolvedRoot + path.dropFirst(root.count))
+            } else {
+                onlyCodexAppends = false
             }
         }
         eventsPending = true
@@ -322,7 +331,14 @@ final class RolloutMonitor {
         queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             self.eventReloadScheduled = false
-            if self.eventsPending { self.reload() }
+            guard self.eventsPending else { return }
+            // A queued explicit reload still performs a full reconciliation.
+            if self.onlyCodexAppends && !self.scanHistoryForEvents && !self.codexEventPaths.isEmpty
+                && self.lastHistoricalScan != .distantPast {
+                self.reloadLocked(codexChangesOnly: true)
+            } else {
+                self.reload()
+            }
         }
     }
 
@@ -381,13 +397,21 @@ final class RolloutMonitor {
     }
 
     @discardableResult
-    private func reloadLocked(searchHistory: Bool = false) -> [ThreadState] {
+    private func reloadLocked(searchHistory: Bool = false, codexChangesOnly: Bool = false) -> [ThreadState] {
         eventsPending = false
+        onlyCodexAppends = true
         if !disabled.contains("codex") { loadTitles() }
         let now = Date()
-        let subagentParents = disabled.contains("codex") ? [:] : scanCodex(now: now, searchHistory: searchHistory)
-        if !disabled.contains("claude") { scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now) }
-        if !disabled.contains("workbuddy") { scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now) }
+        if codexChangesOnly {
+            for path in codexEventPaths { _ = refreshFile(path: path, provider: .codex, now: now) }
+            codexEventPaths.removeAll()
+        } else {
+            if !disabled.contains("codex") { scanCodex(now: now, searchHistory: searchHistory) }
+            if !disabled.contains("claude") { scanProjectDir(provider: .claude, root: claudeProjectsDir, now: now) }
+            if !disabled.contains("workbuddy") { scanProjectDir(provider: .workbuddy, root: workbuddyProjectsDir, now: now) }
+            antigravitySessions = disabled.contains("antigravity") ? [] : AntigravityProvider.sessions(at: antigravityDB)
+        }
+        let subagentParents = disabled.contains("codex") ? [:] : activeSubagents(now: now)
 
         // Cleanup old files.
         if now.timeIntervalSince(lastCleanup) > 600 {
@@ -405,7 +429,7 @@ final class RolloutMonitor {
             }
             return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
         }.map { $0.detachedCopy() }
-        let published = Array(snap) + (disabled.contains("antigravity") ? [] : AntigravityProvider.sessions(at: antigravityDB))
+        let published = Array(snap) + antigravitySessions
         var currentTitles = disabled.contains("codex") ? [:] : titles
         for state in states.values where !disabled.contains(state.provider.rawValue) && !state.customTitle.isEmpty && currentTitles[state.threadId] == nil {
             currentTitles[state.threadId] = state.customTitle
@@ -432,8 +456,9 @@ final class RolloutMonitor {
 
     // MARK: - Codex (nested sessions/YYYY/MM/DD/*.jsonl)
 
-    private func scanCodex(now: Date, searchHistory: Bool) -> [String: Date] {
+    private func scanCodex(now: Date, searchHistory: Bool) {
         let fm = FileManager.default
+        let root = URL(fileURLWithPath: resolvedSessionsPath, isDirectory: true)
         var paths = codexEventPaths
         codexEventPaths.removeAll()
         for (path, state) in states where state.provider == .codex {
@@ -443,7 +468,7 @@ final class RolloutMonitor {
         if searchHistory || scanHistoryForEvents || now.timeIntervalSince(lastHistoricalScan) >= 60 {
             scanHistoryForEvents = false
             lastHistoricalScan = now
-            if let files = fm.enumerator(at: sessionsDir, includingPropertiesForKeys: [], options: [.skipsHiddenFiles]) {
+            if let files = fm.enumerator(at: root, includingPropertiesForKeys: [], options: [.skipsHiddenFiles]) {
                 for case let url as URL in files where url.pathExtension == "jsonl" {
                     paths.insert(url.path)
                 }
@@ -454,15 +479,18 @@ final class RolloutMonitor {
                 guard let date = cal.date(byAdding: .day, value: -off, to: now) else { continue }
                 let parts = cal.dateComponents([.year, .month, .day], from: date)
                 guard let y = parts.year, let m = parts.month, let d = parts.day else { continue }
-                let dir = sessionsDir.appendingPathComponent(String(format: "%04d/%02d/%02d", y, m, d))
+                let dir = root.appendingPathComponent(String(format: "%04d/%02d/%02d", y, m, d))
                 paths.formUnion(sessionPaths(in: dir))
             }
         }
 
+        for path in paths { _ = refreshFile(path: path, provider: .codex, now: now) }
+    }
+
+    private func activeSubagents(now: Date) -> [String: Date] {
         var activeSubagentParents: [String: Date] = [:]
-        for path in paths {
-            guard let state = refreshFile(path: path, provider: .codex, now: now),
-                  state.originator == "Codex Desktop", state.sourceIsDict,
+        for (path, state) in states where state.provider == .codex {
+            guard state.originator == "Codex Desktop", state.sourceIsDict,
                   let parent = state.parentId, let mtime = cursors[path]?.version.mtime,
                   now.timeIntervalSince(mtime) < 150 else { continue }
             activeSubagentParents[parent] = max(activeSubagentParents[parent] ?? .distantPast, mtime)
@@ -572,6 +600,9 @@ final class RolloutMonitor {
                 guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else {
                     throw CocoaError(.fileReadUnknown)
                 }
+                // Only the last valid ISO timestamp in file order survives a batch.
+                // Bound candidates to this chunk and keep the previous date on malformed input.
+                var timestamps: [String] = []
                 chunk.withUnsafeBytes { bytes in
                     guard let start = bytes.baseAddress else { return }
                     var index = 0
@@ -583,12 +614,18 @@ final class RolloutMonitor {
                         let end = start.distance(to: UnsafeRawPointer(newline))
                         if !partial.isEmpty {
                             partial.append(chunk[index..<end])
-                            applyLine(partial, to: state)
+                            applyLine(partial, to: state, timestamps: &timestamps)
                             partial = Data()
                         } else if index < end {
-                            applyLine(chunk[index..<end], to: state)
+                            applyLine(chunk[index..<end], to: state, timestamps: &timestamps)
                         }
                         index = end + 1
+                    }
+                }
+                for timestamp in timestamps.reversed() {
+                    if let date = parseISO(timestamp) {
+                        state.lastActivity = date
+                        break
                     }
                 }
                 remaining -= UInt64(chunk.count)
@@ -596,11 +633,16 @@ final class RolloutMonitor {
         }
     }
 
-    private func applyLine(_ line: Data, to state: ThreadState) {
+    private func applyLine(_ line: Data, to state: ThreadState, timestamps: inout [String]) {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         switch state.provider {
-        case .codex: applyCodex(obj: obj, to: state)
-        case .claude: applyClaude(obj: obj, to: state)
+        case .codex:
+            guard let type = obj["type"] as? String else { return }
+            if let ts = obj["timestamp"] as? String { timestamps.append(ts) }
+            applyCodex(type: type, obj: obj, to: state)
+        case .claude:
+            if let ts = obj["timestamp"] as? String { timestamps.append(ts) }
+            applyClaude(obj: obj, to: state)
         case .workbuddy: applyWorkBuddy(obj: obj, to: state)
         case .antigravity, .zcode: break
         }
@@ -608,12 +650,8 @@ final class RolloutMonitor {
 
     // MARK: Codex parser
 
-    private func applyCodex(obj: [String: Any], to state: ThreadState) {
-        guard let type = obj["type"] as? String else { return }
+    private func applyCodex(type: String, obj: [String: Any], to state: ThreadState) {
         let payload = obj["payload"] as? [String: Any] ?? [:]
-        if let ts = obj["timestamp"] as? String {
-            state.lastActivity = parseISO(ts) ?? state.lastActivity
-        }
         switch type {
         case "session_meta":
             state.threadId = (payload["id"] as? String) ?? (payload["session_id"] as? String) ?? state.threadId
@@ -713,9 +751,6 @@ final class RolloutMonitor {
     }
 
     private func applyClaude(obj: [String: Any], to state: ThreadState) {
-        if let ts = obj["timestamp"] as? String, let d = parseISO(ts) {
-            state.lastActivity = d
-        }
         if (obj["isSidechain"] as? Bool) == true { return }
         if let cwd = obj["cwd"] as? String, !cwd.isEmpty { state.cwd = cwd }
         if let sid = obj["sessionId"] as? String, !sid.isEmpty { state.threadId = sid }

@@ -100,11 +100,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         refreshUI()
+        nextScan = Date().addingTimeInterval(30)
         monitor.reload()
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        timer?.tolerance = 0.1
         RunLoop.main.add(timer!, forMode: .common)
         requestNotificationAuth()
         let d = UserDefaults.standard
@@ -192,11 +194,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let live = threads.filter { !$0.threadId.isEmpty && $0.provider != .zcode && !isArchived($0) }
         let sources: [(ProviderKind, URL?)] = [(.codex, monitor.sessionsDir), (.claude, monitor.claudeProjectsDir),
             (.workbuddy, monitor.workbuddyProjectsDir), (.antigravity, monitor.antigravityDB)]
-        dashboard.model.missingSources = Set(sources.compactMap { provider, url in
+        let missing = Set<String>(sources.compactMap { provider, url in
             guard !disabled.contains(provider.rawValue), let url else { return nil }
             return FileManager.default.isReadableFile(atPath: url.path) ? nil : provider.displayName
         })
-        dashboard.model.days = daily.totals()
+        if dashboard.model.missingSources != missing { dashboard.model.missingSources = missing }
+        let days = daily.totals()
+        if !dashboard.model.days.elementsEqual(days, by: { $0.day == $1.day && $0.tokens == $1.tokens }) {
+            dashboard.model.days = days
+        }
         dashboard.model.reload(live, insights: insights, coordinator: coordinator, deliveries: deliveries,
                                locked: isPrompting, title: displayName(for:), project: projectPath)
     }
@@ -619,9 +625,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let now = Date()
         for t in threads {
             guard t.provider.supportsAutoHandoff else { continue }
-            guard !isArchived(t), deliveries.pending(for: sessionKey(t), file: t.filePath) == nil,
-                  (busyUntil[sessionKey(t)] ?? .distantPast) <= now else { continue }
-            guard !t.handoffDone, !t.createdThread, !t.triggering else { continue }
+            guard t.lastEvent == "task_complete", !t.handoffDone, !t.createdThread, !t.triggering else { continue }
+            let key = sessionKey(t)
+            guard !archivedKeys.contains(key), (busyUntil[key] ?? .distantPast) <= now,
+                  coordinator.canPrompt(key, session: t, now: now),
+                  thresholdReached(t), deliveries.pending(for: key, file: t.filePath) == nil else { continue }
             // Apply a cooldown to new handoff sessions.
             let title = monitor.title(for: t.threadId)
             let handoffOrigin = title.hasPrefix("Pass 交接") || title.hasPrefix("续 · ") || (t.users.first.map { $0.hasPrefix("【续接") || $0.contains("自动交接") || $0.contains("摘要接续") || $0.hasPrefix("继续当前工作：上一轮上下文即将用尽") } ?? false)
@@ -631,8 +639,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let created = (try? FileManager.default.attributesOfItem(atPath: t.filePath))?[.creationDate] as? Date
                 if let c = created, now.timeIntervalSince(c) < 120 { continue }
             }
-            guard coordinator.canPrompt(sessionKey(t), session: t, now: now) else { continue }
-            guard thresholdReached(t) else { continue }
             guard !monitor.isSubagentActive(parentId: t.threadId) else { continue }
             requestHandoff(t, source: .threshold)
             break
@@ -1030,7 +1036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !disabled.contains("codex"), !deliveries.isEmpty, nextCheck <= Date() else { return }
         nextCheck = Date().addingTimeInterval(5)
         for (key, entry) in deliveries {
-            guard entry.phase != .failed, !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
+            guard !entry.isFinished, !threads.contains(where: { sessionKey($0) == key && $0.triggering }),
                   checking.insert(key).inserted else { continue }
             DispatchQueue.global(qos: .utility).async {
                 var updated = entry

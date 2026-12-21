@@ -58,6 +58,10 @@ final class CoordinatorTests: XCTestCase {
         t.triggering = true
         XCTAssertFalse(c.canPrompt(key, session: t))
     }
+    func testSessionTokenPreservesPersistedKeys() {
+        XCTAssertEqual(HandoffCoordinator.token("codex:fixture"), "85c3fc6b228318a88818c4ec")
+    }
+
     func testHistoryIsBoundedAndContainsNoSessionID() {
         for _ in 0..<52 { c.record(key, "已确认") }
         c = HandoffCoordinator(defaults: d)

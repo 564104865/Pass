@@ -182,7 +182,7 @@ struct PendingDelivery: Codable, Equatable {
         return phase
     }
 
-    private var isFinished: Bool { trackingEnded || phase == .started || phase == .failed }
+    var isFinished: Bool { trackingEnded || phase == .started || phase == .failed }
 
     // Advance only through complete events, so partial writes survive restarts.
     private mutating func readEvents() throws {

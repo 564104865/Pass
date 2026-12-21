@@ -45,8 +45,16 @@ final class HandoffCoordinator {
         delays = (try? JSONDecoder().decode([String: Delay].self, from: defaults.data(forKey: "reminders") ?? Data())) ?? [:]
     }
 
+    private static let hex = Array("0123456789abcdef".utf8)
+
     static func token(_ key: String) -> String {
-        SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(24)
+        for byte in SHA256.hash(data: Data(key.utf8)).prefix(12) {
+            bytes.append(hex[Int(byte >> 4)])
+            bytes.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private func save() { defaults.set(try? JSONEncoder().encode(delays), forKey: "reminders") }
@@ -57,7 +65,8 @@ final class HandoffCoordinator {
     }
 
     func reminder(_ key: String) -> Reminder? {
-        delays[Self.token(key)].flatMap { Reminder(rawValue: $0.kind) }
+        guard !delays.isEmpty else { return nil }
+        return delays[Self.token(key)].flatMap { Reminder(rawValue: $0.kind) }
     }
 
     func postpone(_ key: String, session t: ThreadState, choice: Reminder, now: Date = Date()) {
@@ -71,7 +80,7 @@ final class HandoffCoordinator {
         guard t.lastEvent == "task_complete", !t.handoffDone, !t.createdThread, !t.triggering else { return false }
         let age = now.timeIntervalSince(t.lastActivity)
         guard age >= 4 else { return false }
-        guard let delay = delays[Self.token(key)], let choice = Reminder(rawValue: delay.kind) else { return age < 900 }
+        guard !delays.isEmpty, let delay = delays[Self.token(key)], let choice = Reminder(rawValue: delay.kind) else { return age < 900 }
         switch choice {
         case .ignore: return false
         case .five, .fifteen:
