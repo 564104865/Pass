@@ -6,6 +6,6 @@ let package = Package(
     platforms: [.macOS(.v13)],
     targets: [
         .executableTarget(name: "Pass", path: "Sources"),
-        .testTarget(name: "PassTests", dependencies: ["Pass"], path: "Tests")
+        .testTarget(name: "PassTests", dependencies: ["Pass"], path: "Tests", exclude: ["PrivacyCheckTests.py"])
     ]
 )

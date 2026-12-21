@@ -1,15 +1,19 @@
 import AppKit
 
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--migrate-from" {
+    let domain = CommandLine.arguments[2]
+    guard domain.hasSuffix(".pass"), let values = UserDefaults.standard.persistentDomain(forName: domain) else { exit(1) }
+    guard let target = Bundle.main.bundleIdentifier else { exit(1) }
+    Privacy.migrate(values, into: .standard, domain: target)
+    exit(UserDefaults.standard.synchronize() ? 0 : 1)
+}
+
 if CommandLine.arguments.contains("--dump") {
     let snap = RolloutMonitor.shared.reloadSync().sorted { $0.lastActivity > $1.lastActivity }
     let f = ISO8601DateFormatter()
     for t in snap.prefix(10) {
         let pct = t.window > 0 ? Double(t.used) / Double(t.window) * 100 : 0
-        let title = RolloutMonitor.shared.title(for: t.threadId)
-        print(String(format: "%@ | %@ | %@ | model=%@ | used=%d win=%d pct=%.1f%% | total=%d req=%d comp=%d | last=%@ | done=%@ | title=%@",
-                     t.provider.rawValue + ":" + String(t.threadId.prefix(8)), f.string(from: t.lastActivity), t.filePath,
-                     t.model, t.used, t.window, pct, t.totalTokens, t.requests, t.compactions,
-                     t.lastEvent, (t.handoffDone || t.createdThread) ? "1" : "0", title))
+        print("\(t.provider.rawValue) | \(f.string(from: t.lastActivity)) | used=\(t.used) window=\(t.window) pct=\(pct.rounded())% | total=\(t.totalTokens) requests=\(t.requests) compactions=\(t.compactions)")
     }
     exit(0)
 }

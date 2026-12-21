@@ -38,6 +38,8 @@ enum Prefs {
             archivedSessions: [String](),
             messageTemplate: defaultTemplate,
             generateSummary: true,
+            Privacy.history: true,
+            Privacy.retention: 30,
             snoozeStepPct: 5.0,
             paused: false,
         ])
@@ -70,6 +72,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isPrompting = false
     private var settingsWindow: NSWindow?
     private var lastHandoffNote: String = ""
+    private var fallbackMessage: String?
+    @objc private func copyFallback() {
+        guard let text = fallbackMessage else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if pb.setString(text, forType: .string) {
+            fallbackMessage = nil
+            lastHandoffNote = "交接指令已复制，请到目标会话粘贴。"
+        }
+    }
 
     // Settings controls
     private var modePopup: NSPopUpButton?
@@ -79,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusSourcePopup: NSPopUpButton?
     private var templateView: NSTextView?
     private var summaryCheck: NSButton?
+    private var historyCheck: NSButton?
+    private var projectCheck: NSButton?
+    private var retentionPopup: NSPopUpButton?
     private var strategyPopup: NSPopUpButton?
     private var codexViaPopup: NSPopUpButton?
     private var sessions = SessionList()
@@ -98,14 +113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasScanned = false
     private var archivedKeys: Set<String> = []
 
-    private let logURL: URL = {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("Pass.log")
-    }()
+    private let logURL = Privacy.logURL
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.register()
+        DispatchQueue.global(qos: .utility).async {
+            Privacy.expire(in: Privacy.root.appendingPathComponent("handoffs"),
+                           days: UserDefaults.standard.integer(forKey: Privacy.retention))
+        }
         if let data = UserDefaults.standard.data(forKey: "pendingDeliveries"),
            let records = try? JSONDecoder().decode([String: PendingDelivery].self, from: data) {
             deliveries = records
@@ -249,6 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clear.target = self
             clear.representedObject = key
             menu.addItem(clear)
+        }
+        if fallbackMessage != nil {
+            let copy = NSMenuItem(title: "复制上次未发送的交接指令", action: #selector(copyFallback), keyEquivalent: "")
+            copy.target = self
+            menu.addItem(copy)
         }
         if !lastHandoffNote.isEmpty {
             menu.addItem(.separator())
@@ -842,6 +862,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func newThreadName(for t: ThreadState) -> String {
+        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return "Pass 交接" }
         let old = displayName(for: t)
         return cleanDisplayLine("续 · " + old, max: 40)
     }
@@ -849,8 +870,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handoffPrompt(for t: ThreadState, summaryPath: String?, forceNewThread: Bool = false) -> String {
         let remaining = max(0, t.window - t.used)
         let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
-        let title = monitor.title(for: t.threadId)
-        let oldName = displayName(for: t)
+        let share = UserDefaults.standard.bool(forKey: Privacy.history)
+        let title = share ? monitor.title(for: t.threadId) : ""
+        let oldName = share ? displayName(for: t) : "Pass"
         var msg = UserDefaults.standard.string(forKey: Prefs.messageTemplate) ?? Prefs.defaultTemplate
         msg = msg.replacingOccurrences(of: "{rem_pct}", with: String(format: "%.0f", remPct))
         msg = msg.replacingOccurrences(of: "{pct}", with: String(format: "%.0f", pctValue(t) * 100))
@@ -881,6 +903,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handoffBrief(for t: ThreadState, summaryPath: String?) -> String {
         let remaining = max(0, t.window - t.used)
         let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
+        guard UserDefaults.standard.bool(forKey: Privacy.history) else {
+            return "历史对话和 Git 信息未附加。请向用户核实任务目标。"
+        }
         let title = displayName(for: t)
         let proj = projectPath(t)
         var lines: [String] = []
@@ -1167,6 +1192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func claudeSessionName(for t: ThreadState) -> String {
+        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return "Pass 交接" }
         let title = monitor.title(for: t.threadId)
         let base = title.isEmpty ? String(t.threadId.prefix(8)) : title
         let short = String(base.prefix(24))
@@ -1252,15 +1278,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finishClipboardFallback(_ t: ThreadState, message: String, reason: String) {
         DispatchQueue.main.async {
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(message, forType: .string)
+            self.fallbackMessage = message
             t.triggering = false
             self.bumpSnooze(t)
-            let note = "\(reason)。交接指令已复制到剪贴板，请到 \(t.provider.displayName) 粘贴发送。"
+            let note = "\(reason)。可在菜单中手动复制交接指令。"
             self.lastHandoffNote = note
             self.log("handoff fallback provider=\(t.provider.rawValue) id=\(t.threadId): \(reason)")
-            self.notify(title: "Pass · \(t.provider.displayName) 交接指令已复制", body: note)
+            self.notify(title: "Pass · \(t.provider.displayName) 交接未发送", body: note)
             self.refreshUI()
         }
     }
@@ -1400,25 +1424,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Summary
 
     private func writeHandoffSummary(_ t: ThreadState) -> String? {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let cwd = t.cwd
-        var dir: URL
-        if !cwd.isEmpty, fm.fileExists(atPath: cwd), cwd != "/", cwd != home {
-            dir = URL(fileURLWithPath: cwd).appendingPathComponent(".omo/handoffs")
-        } else {
-            dir = monitor.codexHome.appendingPathComponent("handoffs")
-        }
-        if (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) == nil {
-            dir = monitor.codexHome.appendingPathComponent("handoffs")
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = df.string(from: Date())
-        let safe = String(t.threadId.prefix(8)).filter { $0.isLetter || $0.isNumber }
-        let url = dir.appendingPathComponent("handoff-\(stamp)-\(safe.isEmpty ? "session" : safe).md")
+        let cwd = projectPath(t)
+        let project = UserDefaults.standard.bool(forKey: Privacy.project)
+        let dir = project && cwd.hasPrefix("/") && cwd != "/" && cwd != NSHomeDirectory()
+            ? URL(fileURLWithPath: cwd).appendingPathComponent(".omo/handoffs")
+            : Privacy.root.appendingPathComponent("handoffs")
+        let url = dir.appendingPathComponent("handoff-\(UUID().uuidString).md")
+        guard UserDefaults.standard.bool(forKey: Privacy.history) else { return nil }
 
         let dfLong = DateFormatter()
         dfLong.locale = Locale(identifier: "en_US_POSIX")
@@ -1471,7 +1483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lines.append("> 先读取当前生效指令与交接上下文，核对 git 状态，不要重复已完成的部分，按剩余计划推进。")
         lines.append("")
         do {
-            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            try Privacy.write(lines.joined(separator: "\n"), to: url)
             return url.path
         } catch {
             log("write summary failed: \(error)")
@@ -1557,7 +1569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 9
+        root.spacing = 5
         root.edgeInsets = NSEdgeInsets(top: 14, left: 20, bottom: 14, right: 20)
         root.translatesAutoresizingMaskIntoConstraints = false
         w.contentView = root
@@ -1678,10 +1690,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Checkboxes
         root.addArrangedSubview(NSTextField(labelWithString: "达到阈值时始终询问。仅点击「立即交接此会话」可跳过确认。"))
 
-        let summary = NSButton(checkboxWithTitle: "交接时同时生成交接摘要文件（.omo/handoffs 或 ~/.codex/handoffs）", target: nil, action: nil)
+        let summary = NSButton(checkboxWithTitle: "保存交接摘要文件（默认仅存放在 Pass 应用数据目录）", target: nil, action: nil)
         summary.state = UserDefaults.standard.bool(forKey: Prefs.generateSummary) ? .on : .off
         summaryCheck = summary
         root.addArrangedSubview(summary)
+        let sharing = NSButton(checkboxWithTitle: "附带历史对话与 Git 状态（关闭后不保存摘要）", target: nil, action: nil)
+        sharing.state = UserDefaults.standard.bool(forKey: Privacy.history) ? .on : .off
+        historyCheck = sharing
+        root.addArrangedSubview(sharing)
+        let local = NSButton(checkboxWithTitle: "改存项目 .omo/handoffs（可能被 Git 跟踪，不自动清理）", target: nil, action: nil)
+        local.state = UserDefaults.standard.bool(forKey: Privacy.project) ? .on : .off
+        projectCheck = local
+        root.addArrangedSubview(local)
+        let retention = NSPopUpButton()
+        retention.addItems(withTitles: ["私有摘要保留 7 天", "私有摘要保留 30 天", "私有摘要保留 90 天", "不自动清理"])
+        retention.selectItem(at: [7,30,90,0].firstIndex(of: UserDefaults.standard.integer(forKey: Privacy.retention)) ?? 1)
+        retentionPopup = retention
+        root.addArrangedSubview(retention)
 
         let login = NSButton(checkboxWithTitle: "登录时自动启动", target: nil, action: nil)
         login.state = loginItemEnabled() ? .on : .off
@@ -1782,6 +1807,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(tpl.isEmpty ? Prefs.defaultTemplate : tpl, forKey: Prefs.messageTemplate)
         UserDefaults.standard.set(summaryCheck?.state == .on, forKey: Prefs.generateSummary)
 
+        UserDefaults.standard.set(historyCheck?.state == .on, forKey: Privacy.history)
+        UserDefaults.standard.set(projectCheck?.state == .on, forKey: Privacy.project)
+        UserDefaults.standard.set([7,30,90,0][retentionPopup?.indexOfSelectedItem ?? 1], forKey: Privacy.retention)
         let wantLogin = loginCheck?.state == .on
         if wantLogin != loginItemEnabled() {
             do {
@@ -1822,6 +1850,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         codexViaPopup?.selectItem(at: 0)
         templateView?.string = Prefs.defaultTemplate
         summaryCheck?.state = .on
+        historyCheck?.state = .on
+        projectCheck?.state = .off
+        retentionPopup?.selectItem(at: 1)
         fillThresholdField()
     }
 
@@ -1890,17 +1921,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func log(_ msg: String) {
         logLock.lock()
         defer { logLock.unlock() }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let line = "[\(f.string(from: Date()))] \(msg)\n"
-        if let data = line.data(using: .utf8) {
-            if let fh = try? FileHandle(forWritingTo: logURL) {
-                fh.seekToEndOfFile()
-                fh.write(data)
-                try? fh.close()
-            } else {
-                try? data.write(to: logURL)
-            }
-        }
+        try? Privacy.appendLog(msg)
     }
 }

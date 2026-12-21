@@ -31,9 +31,15 @@ open .build/Pass.app
 
 客户端日志和命令格式可能随版本变化。各平台累计量口径不同，Claude 和 WorkBuddy 窗口大小依赖模型估算。显示待确认时，请先检查目标客户端，避免重复发送。
 
-Pass 只读查询 Codex 本地数据库，不移动原会话文件。旧版归档菜单只恢复 Pass 内的可见性。交接指令可能包含最近对话、项目路径和摘要，交由所选客户端处理。发送失败时可能复制到系统剪贴板。
+Pass 只读查询 Codex 本地数据库，不移动原会话文件。旧版归档菜单只恢复 Pass 内的可见性。交接指令可能包含最近对话、项目路径和摘要，交由所选客户端处理。发送失败时可从菜单主动复制指令。
 
-默认生成的摘要保存在项目的 `.omo/handoffs/` 或 `$CODEX_HOME/handoffs/`，可能含对话与 Git 状态。建议将 `.omo/handoffs/` 加到相关项目的 .gitignore。分享 `~/Library/Logs/Pass.log` 或诊断输出前请脱敏。
+从 1.1.1 起，摘要默认存到 `~/Library/Application Support/Pass/handoffs`，启动时清理超过 30 天的新版私有摘要。可选 7、90 天或关闭自动清理。关闭“附带历史对话与 Git 状态”会同时停止保存摘要。项目路径、自定义模板和明确指定的占位符仍可能传给客户端。
+
+项目存储模式使用 `.omo/handoffs/`，请加入项目的 .gitignore。此模式不会自动清理。新诊断日志位于 `~/Library/Application Support/Pass/diagnostics/Pass.log`，只记录固定事件名。旧日志和旧摘要不会自动迁移或删除。
+
+## 升级旧版
+
+应用标识已改为 `io.passapp.Pass`。首次打开新版前退出旧版，完成构建后执行 `scripts/migrate-settings.sh /path/to/old/Pass.app`，再用新版替换旧版。迁移只读取旧版 Pass 配置，保留已设置的新值，包含待确认投递。请重新检查登录项和通知权限。
 
 ## 许可证
 
