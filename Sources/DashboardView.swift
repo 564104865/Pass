@@ -7,12 +7,13 @@ struct DashboardView: View {
     @State private var section = DashboardSection.all
     @State private var tab = DashboardTab.recent
     @State private var query = ""
-    @State private var remainingFirst = false
+    private enum Sort { case activity, total, remaining }
+    @State private var sort: Sort = .activity
     @State private var folded = Set<String>()
     @State private var expanded: String?
     @State private var initialSelection = true
     @State private var inspected: DashboardRow?
-    @State private var trend: Trend = .context
+    @State private var trend: Trend = .total
     @AppStorage("librarySidebarHidden") private var collapsed = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var jump: String?
@@ -28,7 +29,7 @@ struct DashboardView: View {
     private var ink: Color { dark ? Color(rgb: 0xf1f3f8) : Color(rgb: 0x1a2029) }
 
     var body: some View {
-        let groups = DashboardLibrary.groups(model.rows, section: section, tab: tab, query: query, remainingFirst: remainingFirst)
+        let groups = DashboardLibrary.groups(model.rows, section: section, tab: tab, query: query, remainingFirst: sort == .remaining, totalFirst: sort == .total)
         let first = groups.first?.rows.first?.id
         return GeometryReader { size in
             HStack(spacing: 0) {
@@ -269,12 +270,13 @@ struct DashboardView: View {
             tabButton(.completed, tr("Completed", "已完成"))
             Spacer(minLength: 0)
             Menu {
-                Picker(tr("Sort", "排序"), selection: $remainingFirst) {
-                    Text(tr("Last activity", "按活跃时间")).tag(false)
-                    Text(tr("Least remaining", "按剩余比例")).tag(true)
+                Picker(tr("Sort", "排序"), selection: $sort) {
+                    Text(tr("Last activity", "按活跃时间")).tag(Sort.activity)
+                    Text(tr("Highest total", "按累计用量")).tag(Sort.total)
+                    Text(tr("Least remaining", "按窗口剩余比例")).tag(Sort.remaining)
                 }
             } label: {
-                Label(remainingFirst ? tr("Remaining", "按剩余比例") : tr("Activity", "按活跃时间"), systemImage: "arrow.up.arrow.down")
+                Label(sort == .total ? tr("Total", "按累计用量") : sort == .remaining ? tr("Remaining", "按剩余比例") : tr("Activity", "按活跃时间"), systemImage: "arrow.up.arrow.down")
                     .font(.system(size: 12))
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().passPointer().tint(muted)
         }.padding(.leading, 30).padding(.trailing, 40).padding(.top, 16).padding(.bottom, 8)
@@ -337,7 +339,7 @@ struct DashboardView: View {
             .onChange(of: query) { _ in
                 if jump == nil { proxy.scrollTo("library-top", anchor: .top) }
             }
-            .onChange(of: remainingFirst) { _ in proxy.scrollTo("library-top", anchor: .top) }
+            .onChange(of: sort) { _ in proxy.scrollTo("library-top", anchor: .top) }
             .onChange(of: jump) { target in
                 guard let target else { return }
                 DispatchQueue.main.async {
@@ -428,11 +430,13 @@ struct DashboardView: View {
     }
 
     @ViewBuilder private func meter(_ row: DashboardRow) -> some View {
-        if let fraction = usageFraction(row) {
+        if !isAntigravity(row), row.total > 0 {
             HStack(spacing: 12) {
-                ContextMeter(fraction: fraction).frame(width: 92)
-                Text(fraction.formatted(.percent.precision(.fractionLength(0))))
-                    .font(.callout.monospacedDigit()).frame(minWidth: 44, alignment: .trailing)
+                if let fraction = row.totalProgress {
+                    ContextMeter(fraction: fraction).frame(width: 82)
+                }
+                Text(row.total.formatted() + " tokens")
+                    .font(.callout.monospacedDigit()).frame(minWidth: 110, alignment: .trailing)
             }
         } else {
             Text(isAntigravity(row) ? tr("Metadata only", "仅会话信息") : tr("No usage", "暂无用量"))
@@ -466,13 +470,8 @@ struct DashboardView: View {
                         SessionTrend(row: row, english: model.english, blue: blue, muted: muted)
                             .id(row.id)
                             .frame(width: space.size.width * 0.45)
-                        if row.window > 0 {
-                            metric(tr("Remaining","剩余上下文"), max(0,row.window - row.used))
-                            metric(tr("Capacity","窗口容量"), row.window)
-                        } else {
-                            metric(tr("Total tokens","累计 Token"), row.total)
-                            metric(tr("Requests","请求次数"), row.requests)
-                        }
+                        metric(tr("Requests","请求次数"), row.requests)
+                        metric(tr("Compactions","压缩次数"), row.compactions)
                     }
                 }.frame(height: 76)
             }
@@ -556,6 +555,11 @@ struct DashboardView: View {
                     metric(tr("Requests","请求次数"), row.requests)
                     metric(tr("Compactions","压缩次数"), row.compactions)
                 }
+                if row.window > 0 {
+                    Text(tr("Context window", "上下文窗口") + "  " + row.used.formatted() + " / " + row.window.formatted()
+                         + "  ·  " + tr("Remaining", "剩余") + " " + max(0, row.window - row.used).formatted())
+                        .font(.callout.monospacedDigit()).foregroundColor(muted)
+                }
                 trendCard(row)
             }
             if !row.links.isEmpty || !row.history.isEmpty {
@@ -614,11 +618,6 @@ struct DashboardView: View {
 
     private func isStatusSession(_ row: DashboardRow) -> Bool {
         !isAntigravity(row) && model.statusSessionID == row.id
-    }
-
-    private func usageFraction(_ row: DashboardRow) -> Double? {
-        guard !isAntigravity(row), row.window > 0 else { return nil }
-        return Double(max(0, row.used)) / Double(row.window)
     }
 
     private func trendCard(_ row: DashboardRow) -> some View {

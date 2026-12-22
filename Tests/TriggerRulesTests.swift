@@ -16,6 +16,18 @@ final class TriggerRulesTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
     }
 
+    func testProgressUsesOnlyTheActiveCumulativeThreshold() throws {
+        XCTAssertEqual(TriggerRules.totalLimit(for: .codex, defaults: defaults), 9_000_000)
+        XCTAssertNil(TriggerRules.totalLimit(for: .antigravity, defaults: defaults))
+        try save(.codex, .all, [.totalTokens: "2m", .remainingPct: "10"])
+        XCTAssertEqual(TriggerRules.totalLimit(for: .codex, defaults: defaults), 2_000_000)
+        defaults.set("remainingPct", forKey: Prefs.triggerMode)
+        XCTAssertNil(TriggerRules.totalLimit(for: .claude, defaults: defaults))
+        XCTAssertEqual(TriggerRules.totalLimit(for: .codex, defaults: defaults), 2_000_000)
+        try save(.codex, .any, [.remainingTokens: "30000"])
+        XCTAssertNil(TriggerRules.totalLimit(for: .codex, defaults: defaults))
+    }
+
     func testInheritedTotalUsesOnlyCumulativeTokens() {
         let t = thread(total: 8_999_999)
         XCTAssertFalse(matches(t))

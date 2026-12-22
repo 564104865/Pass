@@ -286,15 +286,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item(text("进度环来源", "Progress Ring"), "circle.dotted", in: menu).submenu = ringMenu()
         let sessions = NSMenu()
         sessions.autoenablesItems = false
-        let live = threads.filter { ($0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && !isArchived($0) }
+        let live = threads.filter { ($0.totalTokens > 0 || $0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && !isArchived($0) }
         let mode = UserDefaults.standard.integer(forKey: Prefs.displayMode)
         if !live.isEmpty {
             // Level 1: one entry per tool; level 2: its sessions; level 3: session details / actions.
             for provider in [ProviderKind.codex, .claude, .workbuddy, .antigravity, .zcode] {
                 let list = live.filter { $0.provider == provider }
                 if list.isEmpty { continue }
-                let pending = list.filter { !$0.handoffDone && !$0.createdThread }
-                let rep = pending.first ?? list.first!
+                let rep = StatusSelection.session(list, source: provider.rawValue) ?? list[0]
                 let toolItem = NSMenuItem(title: "\(provider.displayName) · \(compactStatus(for: rep, mode: mode))（\(list.count)）", action: nil, keyEquivalent: "")
                 toolItem.image = menuIcon(provider.displayName)
                 let toolSub = NSMenu()
@@ -328,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let archivedList = threads.filter { ($0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && isArchived($0) }
+        let archivedList = threads.filter { ($0.totalTokens > 0 || $0.window > 0 || $0.used > 0 || $0.provider == .antigravity) && isArchived($0) }
             .sorted { $0.lastActivity > $1.lastActivity }
         if !archivedKeys.isEmpty {
             let archItem = NSMenuItem(title: "已归档（\(archivedKeys.count)）", action: nil, keyEquivalent: "")
@@ -450,19 +449,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.submenu = sub
             return item
         }
-        let remaining = max(0, cur.window - cur.used)
-        let remPct = cur.window > 0 ? Double(remaining) / Double(cur.window) * 100 : 0
-        addInfo(String(format: "窗口 %@ · 剩余 %@（%.1f%%）", fmt(cur.window), fmt(remaining), remPct), to: sub, color: .secondaryLabelColor)
-
-        addInfo("模型 \(cur.model.isEmpty ? "?" : cur.model)", to: sub, color: .secondaryLabelColor)
-
-        let trigMode = UserDefaults.standard.string(forKey: Prefs.triggerMode) ?? "totalTokens"
-        if trigMode == "totalTokens" {
-            let limit = UserDefaults.standard.integer(forKey: Prefs.totalTokensThreshold)
-            addInfo(String(format: "累计 %@ / %@ tokens · %d 次请求 · 压缩 %d 次", fmtShort(cur.totalTokens), fmtShort(limit), cur.requests, cur.compactions), to: sub, color: .secondaryLabelColor)
-        } else {
-            addInfo(String(format: "累计 %.2fM tokens · %d 次请求 · 压缩 %d 次", Double(cur.totalTokens) / 1_000_000.0, cur.requests, cur.compactions), to: sub, color: .secondaryLabelColor)
+        let total = cur.totalTokens > 0 ? cur.totalTokens.formatted() + " tokens" : "暂无数据"
+        addInfo("累计 " + total, to: sub, weight: .medium)
+        if let limit = TriggerRules.totalLimit(for: cur.provider) {
+            addInfo("累计阈值 " + limit.formatted() + " tokens", to: sub, color: .secondaryLabelColor)
         }
+        addInfo("模型 \(cur.model.isEmpty ? "?" : cur.model) · \(cur.requests) 次请求 · 压缩 \(cur.compactions) 次", to: sub, color: .secondaryLabelColor)
 
         let stateText: String
         if cur.handoffDone || cur.createdThread {
@@ -517,9 +509,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let paused = UserDefaults.standard.bool(forKey: Prefs.paused)
         let provider = selected?.provider.displayName
-        let used = selected?.used ?? 0
-        let window = selected?.window ?? 0
-        button.image = StatusRing.image(provider: provider, used: used, window: window, paused: paused)
+        let total = selected?.totalTokens ?? 0
+        let limit = selected.flatMap { TriggerRules.totalLimit(for: $0.provider) }
+        button.image = StatusRing.image(provider: provider, used: total, window: total > 0 ? limit ?? 0 : 0, paused: paused)
         let model = dashboard.model
         let selectedID = selected.map(sessionKey)
         let pinned = source.hasPrefix("session:")
@@ -528,8 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.statusSessionID != fixedID { model.statusSessionID = fixedID }
         if model.ringPinned != pinned { model.ringPinned = pinned }
         var value = provider ?? model.text("暂无会话", "No sessions")
-        if window > 0 && used >= 0 {
-            value += model.text("，已用 ", ", used ") + (Double(used) / Double(window)).formatted(.percent)
+        if total > 0 {
+            value += model.text("，累计 ", ", total ") + total.formatted() + " tokens"
+            if let limit { value += model.text("，累计阈值 ", ", threshold ") + limit.formatted() }
         } else if provider != nil {
             value += model.text("，用量未知", ", usage unavailable")
         }
@@ -539,15 +532,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func compactStatus(for t: ThreadState, mode: Int) -> String {
         if t.provider == .antigravity { return "仅会话信息" }
-        let remaining = max(0, t.window - t.used)
-        let remPct = t.window > 0 ? Double(remaining) / Double(t.window) * 100 : 0
+        guard t.totalTokens > 0 else { return dashboard.model.text("暂无累计用量", "Total unavailable") }
+        let total = fmtShort(t.totalTokens)
         switch mode {
-        case 0:
-            return String(format: "余%.0f%%", remPct)
-        case 2:
-            return "\(shortModel(t.model)) 余\(fmtShort(remaining))"
+        case 0: return total + " tokens"
+        case 2: return shortModel(t.model) + " · " + total
         default:
-            return "余\(fmtShort(remaining))/\(fmtShort(t.window))"
+            guard let limit = TriggerRules.totalLimit(for: t.provider) else { return total + " tokens" }
+            return total + " / " + fmtShort(limit)
         }
     }
 
@@ -1130,7 +1122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func ringChoices() -> [RingChoice] {
         let text = dashboard.model.text
-        var choices = [RingChoice(id: "auto", title: text("自动（已用比例最高）", "Automatic (highest usage %)"))]
+        var choices = [RingChoice(id: "auto", title: text("自动（累计用量最高）", "Automatic (highest total)"))]
         let providers: [ProviderKind] = [.codex, .claude, .workbuddy]
         choices += providers.map { RingChoice(id: $0.rawValue, title: $0.displayName) }
         var seen = Set<String>()
@@ -1208,13 +1200,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Formatting & logging
-
-    private func fmt(_ n: Int) -> String {
-        let f = NumberFormatter()
-        f.numberStyle = .decimal
-        f.groupingSeparator = ","
-        return f.string(from: NSNumber(value: n)) ?? "\(n)"
-    }
 
     private func fmtShort(_ n: Int) -> String {
         if n >= 1_000_000 {

@@ -427,7 +427,7 @@ final class RolloutMonitor {
             if s.provider == .codex {
                 return (s.originator == "Codex Desktop" || s.originator == "pass") && !s.sourceIsDict
             }
-            return !s.isSidechain && !s.threadId.isEmpty && (s.used > 0 || s.window > 0)
+            return !s.isSidechain && !s.threadId.isEmpty && (s.totalTokens > 0 || s.used > 0 || s.window > 0)
         }.map { $0.detachedCopy() }
         let published = Array(snap) + antigravitySessions
         var currentTitles = disabled.contains("codex") ? [:] : titles

@@ -29,26 +29,27 @@ struct QuickOverview: View {
                                 metadata(row)
                             }
                             Spacer(minLength: 0)
-                            usage(row).font(.system(size: 21, weight: .semibold, design: .rounded))
+                            if row.totalProgress == nil { usage(row) }
                         }
-                        if let ratio = fraction(row) {
-                            ContextMeter(fraction: ratio).padding(.vertical, 2)
-                            HStack {
-                                Text(model.text("已用 ", "Used ") + row.used.formatted())
+                        if let ratio = row.totalProgress, let limit = row.totalLimit {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(row.total.formatted()).font(.system(size: 21, weight: .semibold, design: .rounded))
+                                Text("tokens").foregroundStyle(.secondary)
                                 Spacer()
-                                Text(model.text("剩余 ", "Free ") + max(0, row.window - row.used).formatted())
-                            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(model.text("阈值 ", "Limit ") + limit.formatted()).foregroundStyle(.secondary)
+                            }.font(.callout.monospacedDigit())
+                            ContextMeter(fraction: ratio)
                         }
                     }.padding(.horizontal, 8).padding(.vertical, 5)
                 }.focused($focus, equals: .session(row.id))
             } else {
                 Text(model.ringPinned ? model.text("固定会话暂不可用", "Pinned session unavailable")
-                     : model.text("暂无可用的上下文数据", "No context data available"))
+                     : model.text("暂无累计用量", "No total usage available"))
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 52)
             }
             if !recent.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(model.text("最近会话", "Recent Sessions"))
+                    Text(model.text("最近会话 · 累计用量", "Recent sessions · Total tokens"))
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 8).padding(.bottom, 3)
                     ForEach(Array(recent)) { row in
@@ -122,14 +123,9 @@ struct QuickOverview: View {
             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
     }
 
-    private func fraction(_ row: DashboardRow) -> Double? {
-        guard row.provider != "Antigravity", row.window > 0, row.used >= 0 else { return nil }
-        return Double(row.used) / Double(row.window)
-    }
-
     @ViewBuilder private func usage(_ row: DashboardRow) -> some View {
-        if let ratio = fraction(row) {
-            Text(ratio, format: .percent.precision(.fractionLength(0))).fixedSize()
+        if row.total > 0 && row.provider != "Antigravity" {
+            Text(row.total.formatted() + " tokens").monospacedDigit().fixedSize()
         } else {
             Text("—").accessibilityLabel(model.text("用量未知", "Usage unavailable"))
         }

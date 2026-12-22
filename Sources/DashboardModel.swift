@@ -17,6 +17,11 @@ struct DashboardRow: Identifiable, Equatable {
         return String(display)
     }
 
+    var totalLimit: Int? = nil
+    var totalProgress: Double? {
+        guard let totalLimit, totalLimit > 0, total > 0 else { return nil }
+        return Double(total) / Double(totalLimit)
+    }
     var stepCount: Int? = nil
     var reviewID: UUID? = nil
     var locked = false
@@ -76,6 +81,9 @@ final class DashboardModel: ObservableObject {
         let relations = insights.relations(among: keys)
         let entries = coordinator.history.map(translated)
         if entries != history { history = entries }
+        let limits = [ProviderKind.codex, .claude, .workbuddy].reduce(into: [ProviderKind: Int]()) {
+            $0[$1] = TriggerRules.totalLimit(for: $1)
+        }
         let newRows = zip(keys, sessions).map { key, t -> DashboardRow in
             let delivery = deliveries.pending(for: key, file: t.filePath)
             let phase = delivery?.phase
@@ -100,7 +108,7 @@ final class DashboardModel: ObservableObject {
                 needsAttention: review ||
                     (!ignored && !done && phase == nil && !t.triggering && TriggerRules.matches(t)),
                 samples: insights.samples(for: key), history: entries.filter { $0.contains(identifier) },
-                links: relations[key] ?? [], stepCount: t.stepCount,
+                links: relations[key] ?? [], totalLimit: limits[t.provider], stepCount: t.stepCount,
                 reviewID: review ? delivery?.id : nil, locked: locked || phase == .started)
         }
         if rows != newRows { rows = newRows }

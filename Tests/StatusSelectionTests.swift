@@ -13,15 +13,19 @@ final class StatusSelectionTests: XCTestCase {
         row.threadId = id
         row.window = window
         row.used = used
+        row.totalTokens = max(0, used)
         return row
     }
 
-    func testSelectionMatchesMenuAndUsesRatio() {
+    func testSelectionUsesTotalsEvenWhenWindowRatiosDisagree() {
         let finished = session(.codex, 99)
         finished.handoffDone = true
         let current = session(.codex, 68)
         let older = session(.codex, 98)
         let other = session(.claude, 120, 200)
+        current.totalTokens = 800_000
+        other.totalTokens = 100_000
+        other.used = 195
         let rows = [finished, current, older, other]
         XCTAssertTrue(StatusSelection.session(rows, source: "auto") === current)
         XCTAssertTrue(StatusSelection.session(rows, source: "claude") === other)
@@ -36,7 +40,10 @@ final class StatusSelectionTests: XCTestCase {
         XCTAssertNil(StatusSelection.session([invalid], source: "auto"))
         XCTAssertTrue(StatusSelection.session([invalid, unknown], source: "auto") === unknown)
         let empty = session(.codex, 0)
-        XCTAssertTrue(StatusSelection.session([unknown, empty], source: "auto") === empty)
+        XCTAssertNil(StatusSelection.session([empty], source: "auto"))
+        let totalOnly = session(.codex, 0, 0)
+        totalOnly.totalTokens = 500_000
+        XCTAssertTrue(StatusSelection.session([unknown, totalOnly], source: "auto") === totalOnly)
     }
 
     func testPinnedSourceSelectsExactSessionBeforeProviderCandidates() {

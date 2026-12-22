@@ -412,9 +412,9 @@ private struct SettingsForm: View {
         Group {
             Section(t("菜单栏", "Menu Bar")) {
                 Picker(t("菜单摘要样式", "Menu summary style"), selection: $model.draft.displayMode) {
-                    Text(t("剩余百分比（余46%）", "Remaining percentage (46%)")).tag(0)
-                    Text(t("剩余 / 窗口（余92k/200k）", "Remaining / window (92k/200k)")).tag(1)
-                    Text(t("模型 + 剩余（DS 余92k）", "Model + remaining (DS 92k)")).tag(2)
+                    Text(t("累计用量（1.8M）", "Total tokens (1.8M)")).tag(0)
+                    Text(t("累计 / 阈值（1.8M / 9M）", "Total / threshold (1.8M / 9M)")).tag(1)
+                    Text(t("模型 + 累计（DS · 1.8M）", "Model + total (DS · 1.8M)")).tag(2)
                 }
                 .passPointer()
                 Picker(t("进度环来源", "Progress ring source"), selection: $model.draft.statusSource) {

@@ -35,7 +35,7 @@ struct DashboardGroup: Identifiable {
 enum DashboardLibrary {
     static func groups(
         _ rows: [DashboardRow], section: DashboardSection, tab: DashboardTab,
-        query: String, remainingFirst: Bool
+        query: String, remainingFirst: Bool, totalFirst: Bool = false
     ) -> [DashboardGroup] {
         guard section != .history else { return [] }
 
@@ -48,14 +48,24 @@ enum DashboardLibrary {
             }
         }
         let projects = Dictionary(grouping: matching, by: \.project)
-        let precedes: (DashboardRow, DashboardRow) -> Bool = remainingFirst
-            ? { remainingRatio($0) < remainingRatio($1) }
-            : { $0.activity > $1.activity }
+        func amount(_ row: DashboardRow) -> Int {
+            row.provider == "Antigravity" ? 0 : max(0, row.total)
+        }
+        func precedes(_ a: DashboardRow, _ b: DashboardRow) -> Bool {
+            if totalFirst { return amount(a) > amount(b) }
+            return remainingFirst ? remainingRatio(a) < remainingRatio(b) : a.activity > b.activity
+        }
 
         var seen = Set<String>()
         let groups = matching.compactMap { row -> DashboardGroup? in
             guard seen.insert(row.project).inserted, let projectRows = projects[row.project] else { return nil }
             return DashboardGroup(id: row.project, rows: projectRows.sorted(by: precedes))
+        }
+        if totalFirst {
+            let totals = projects.mapValues { rows in
+                rows.reduce(0) { sum, row in sum + min(amount(row), Int.max - sum) }
+            }
+            return groups.sorted { totals[$0.id, default: 0] > totals[$1.id, default: 0] }
         }
         return groups.sorted { precedes($0.rows[0], $1.rows[0]) }
     }

@@ -57,13 +57,13 @@ enum StatusRing {
         } else if window <= 0 || used < 0 {
             state = .unavailable
             progress = 0
-            description = "用量不可用"
+            description = "进度不可用"
         } else {
             // Half-percent buckets keep cache keys stable. Full-width division preserves
             // the exact threshold for every Int input without overflowing.
             progress = window.dividingFullWidth(min(used, window).multipliedFullWidth(by: steps)).quotient
             state = progress >= 190 ? .critical : progress >= 160 ? .warning : .normal
-            description = "上下文已用 \(progress / 2)%"
+            description = "累计用量达到阈值的  \(progress / 2)%"
         }
 
         let key = "\(state.rawValue):\(progress):\(provider)" as NSString

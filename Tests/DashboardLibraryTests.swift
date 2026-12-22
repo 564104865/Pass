@@ -4,14 +4,14 @@ import XCTest
 final class DashboardLibraryTests: XCTestCase {
     private func row(
         _ id: String, project: String = "/work/project", provider: String = "Codex",
-        activity: TimeInterval = 0, used: Int = 20, window: Int = 100,
+        activity: TimeInterval = 0, used: Int = 20, window: Int = 100, total: Int = 0,
         favorite: Bool = false, pinned: Bool = false, ignored: Bool = false,
         completed: Bool = false, needsAttention: Bool = false
     ) -> DashboardRow {
         DashboardRow(
             id: id, title: "Review \(id)", project: project, provider: provider,
             model: "Swift Model", status: "Turn complete", used: used, window: window,
-            total: 0, requests: 0, compactions: 0, activity: Date(timeIntervalSince1970: activity),
+            total: total, requests: 0, compactions: 0, activity: Date(timeIntervalSince1970: activity),
             favorite: favorite, pinned: pinned, ignored: ignored, busy: false,
             completed: completed, needsAttention: needsAttention, samples: [], history: [], links: []
         )
@@ -81,6 +81,28 @@ final class DashboardLibraryTests: XCTestCase {
         XCTAssertEqual(groups.map(\.id), ["/work/project", "/other", "/unknown"])
         XCTAssertEqual(groups.map { $0.rows.map(\.id) }, [
             ["equal-first", "equal-second", "empty", "unknown-row"], ["other-project"], ["unknown-group"]
+        ])
+    }
+
+    func testTotalFirstSortsRowsAndGroupsByCumulativeTotalAndKeepsAntigravityLast() {
+        let rows = [
+            row("alpha-low", project: "/alpha", total: 20),
+            row("alpha-first", project: "/alpha", total: 50),
+            row("alpha-antigravity", project: "/alpha", provider: "Antigravity", total: 999),
+            row("beta-low", project: "/beta", total: 60),
+            row("alpha-second", project: "/alpha", total: 50),
+            row("beta-high", project: "/beta", total: 70),
+            row("gamma-antigravity", project: "/gamma", provider: "Antigravity", total: 999)
+        ]
+        let groups = DashboardLibrary.groups(
+            rows, section: .all, tab: .recent, query: "", remainingFirst: false, totalFirst: true
+        )
+
+        XCTAssertEqual(groups.map(\.id), ["/beta", "/alpha", "/gamma"])
+        XCTAssertEqual(groups.map { $0.rows.map(\.id) }, [
+            ["beta-high", "beta-low"],
+            ["alpha-first", "alpha-second", "alpha-low", "alpha-antigravity"],
+            ["gamma-antigravity"]
         ])
     }
 }

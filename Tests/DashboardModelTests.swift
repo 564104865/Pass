@@ -29,6 +29,22 @@ final class DashboardModelTests: XCTestCase {
                      deliveries: deliveries, locked: locked, title: { _ in "Example" }, project: { $0.cwd })
     }
 
+    func testTotalProgressSurvivesWindowCompression() throws {
+        session.totalTokens = 4_500_000
+        reload()
+        var row = try XCTUnwrap(model.rows.first)
+        row.totalLimit = 9_000_000
+        XCTAssertEqual(row.totalProgress, 0.5)
+        session.used = 5
+        session.totalTokens = 5_400_000
+        reload()
+        row = try XCTUnwrap(model.rows.first)
+        row.totalLimit = 9_000_000
+        XCTAssertEqual(row.totalProgress, 0.6)
+        row.totalLimit = nil
+        XCTAssertNil(row.totalProgress)
+    }
+
     func testRefreshUsesSnapshotAndPreservesPreference() throws {
         insights.toggleFavorite(key)
         insights.togglePin(key)

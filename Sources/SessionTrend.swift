@@ -17,7 +17,7 @@ struct SessionTrend: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text((english ? "Used  " : "已用上下文  ") + (selected?.used ?? row.used).formatted())
+                Text((english ? "Total  " : "累计用量  ") + (selected?.total ?? row.total).formatted())
                     .monospacedDigit()
                 Spacer(minLength: 0)
                 if let point = selected {
@@ -42,10 +42,10 @@ struct SessionTrend: View {
     private var chart: some View {
         Chart {
             ForEach(row.samples) { point in
-                AreaMark(x: .value("Time", point.date), y: .value("Tokens", point.used))
+                AreaMark(x: .value("Time", point.date), y: .value("Tokens", point.total))
                     .foregroundStyle(LinearGradient(colors: [blue.opacity(0.21), blue.opacity(0)],
                                                     startPoint: .top, endPoint: .bottom))
-                LineMark(x: .value("Time", point.date), y: .value("Tokens", point.used))
+                LineMark(x: .value("Time", point.date), y: .value("Tokens", point.total))
                     .foregroundStyle(blue).lineStyle(StrokeStyle(lineWidth: 2.2, lineJoin: .round))
             }
             if let selected {
@@ -53,7 +53,7 @@ struct SessionTrend: View {
                     .foregroundStyle(blue.opacity(0.4)).lineStyle(StrokeStyle(dash: [3, 2]))
             }
             if let point = selected ?? row.samples.last {
-                PointMark(x: .value("Time", point.date), y: .value("Tokens", point.used))
+                PointMark(x: .value("Time", point.date), y: .value("Tokens", point.total))
                     .foregroundStyle(blue).symbolSize(45)
             }
         }

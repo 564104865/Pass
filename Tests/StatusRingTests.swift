@@ -57,7 +57,7 @@ final class StatusRingTests: XCTestCase {
             .first { $0.pixelsWide == 40 })
         let generic = try render(used: 0, window: 0)
         XCTAssertNotEqual(try color(bitmap, x: 20, y: 29), try color(generic, x: 20, y: 29))
-        XCTAssertEqual(image.accessibilityDescription, "用量不可用")
+        XCTAssertEqual(image.accessibilityDescription, "进度不可用")
     }
 
     func testZeroMissingAndPausedHaveDifferentGeometry() throws {

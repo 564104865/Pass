@@ -139,6 +139,20 @@ enum TriggerRules {
         var errorDescription: String? { message }
     }
 
+    static func totalLimit(for provider: ProviderKind, defaults: UserDefaults = .standard) -> Int? {
+        guard provider.supportsAutoHandoff else { return nil }
+        if let stored = defaults.dictionary(forKey: overridesKey)?[provider.rawValue] {
+            guard let fields = stored as? [String: String], let input = Input(stored: fields) else { return nil }
+            if input.mode != .inherit {
+                guard let conditions = try? input.validate().conditions else { return nil }
+                for case let .totalTokens(limit) in conditions { return limit }
+                return nil
+            }
+        }
+        guard case let .totalTokens(limit) = inheritedCondition(defaults) else { return nil }
+        return limit
+    }
+
     static func matches(_ t: ThreadState, defaults: UserDefaults = .standard) -> Bool {
         reason(t, defaults: defaults) != ""
     }

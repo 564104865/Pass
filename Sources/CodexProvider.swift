@@ -142,7 +142,7 @@ extension AppDelegate {
         }
         // 1. initialize
         guard write(["method": "initialize", "id": 1, "params": [
-            "clientInfo": ["name": "pass", "title": "Pass", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.9"],
+            "clientInfo": ["name": "pass", "title": "Pass", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.10"],
             "capabilities": ["experimentalApi": true, "requestAttestation": false],
         ]]) else { return cleanup("write initialize failed") }
         var gotInit = false
