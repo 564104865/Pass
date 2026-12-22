@@ -19,7 +19,20 @@ private struct DeliveryEvent {
 
     var eventType: String? { type == "event_msg" ? payload["type"] as? String : nil }
     var turnID: String? { payload["turn_id"] as? String }
-    var userMessage: String? { eventType == "user_message" ? payload["message"] as? String : nil }
+    private var completedUser: [String: Any]? {
+        guard eventType == "item_completed", let item = payload["item"] as? [String: Any],
+              item["type"] as? String == "UserMessage" else { return nil }
+        return item
+    }
+
+    var isUserMessage: Bool { eventType == "user_message" || completedUser != nil }
+
+    var userMessage: String? {
+        if eventType == "user_message" { return payload["message"] as? String }
+        guard let content = completedUser?["content"] as? [[String: Any]], content.count == 1,
+              content[0]["type"] as? String == "text" else { return nil }
+        return content[0]["text"] as? String
+    }
 
     var isAssistant: Bool {
         if eventType == "agent_message", let message = payload["message"] as? String {
@@ -106,6 +119,7 @@ struct PendingDelivery: Codable, Equatable {
     private var observedTurnID: String?
     private var precedingStart = false
     private var trackingEnded = false
+    private var readsCompletedItems = true
 
     private static let confirmationTimeout: TimeInterval = 120
 
@@ -141,7 +155,7 @@ struct PendingDelivery: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, file, offset, digest, destinationToken, identity, anchor, receipt, startEvidence, createdAt, phase, matched, turnID, observedTurnID, precedingStart, trackingEnded
+        case readsCompletedItems, id, file, offset, digest, destinationToken, identity, anchor, receipt, startEvidence, createdAt, phase, matched, turnID, observedTurnID, precedingStart, trackingEnded
     }
 
     init(from decoder: Decoder) throws {
@@ -161,6 +175,7 @@ struct PendingDelivery: Codable, Equatable {
         turnID = try values.decodeIfPresent(String.self, forKey: .turnID)
         observedTurnID = try values.decodeIfPresent(String.self, forKey: .observedTurnID)
         precedingStart = try values.decodeIfPresent(Bool.self, forKey: .precedingStart) ?? false
+        readsCompletedItems = try values.decodeIfPresent(Bool.self, forKey: .readsCompletedItems) ?? false
         trackingEnded = try values.decodeIfPresent(Bool.self, forKey: .trackingEnded) ?? false
     }
 
@@ -202,6 +217,18 @@ struct PendingDelivery: Codable, Equatable {
             trackingEnded = true
             return
         }
+        // Older versions skipped completed user items. Replay once, only from
+        // the verified pre-send boundary, never from arbitrary earlier history.
+        if !readsCompletedItems {
+            readsCompletedItems = true
+            if !matched, let anchor, let count = UInt64(exactly: anchor.count),
+               anchor.start <= offset, count <= offset - anchor.start {
+                offset = anchor.start + count
+                clearPrecedingTurn()
+                startEvidence = nil
+                observedTurnID = nil
+            }
+        }
         try handle.seek(toOffset: offset)
         var position = offset
         var pending = Data()
@@ -236,7 +263,7 @@ struct PendingDelivery: Codable, Equatable {
     private mutating func apply(_ event: DeliveryEvent) {
         let evidenceTurnID = event.turnID ?? observedTurnID
         let mismatchedTurn = turnID != nil && evidenceTurnID != nil && turnID != evidenceTurnID
-        if event.eventType == "user_message" {
+        if event.isUserMessage {
             if matched {
                 // A later user event without a shared turn ID ends attribution.
                 if mismatchedTurn || turnID == nil || event.turnID == nil {

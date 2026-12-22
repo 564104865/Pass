@@ -129,6 +129,36 @@ final class DeliveryTrackerTests: XCTestCase {
         XCTAssertEqual(delivery.poll(), .received)
     }
 
+    private let completedUser = #"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"target","item":{"type":"UserMessage","content":[{"type":"text","text":"continue"}]}}}"#
+
+    func testCompletedUserItemRequiresExactMessageAndMatchingTurn() throws {
+        for (from, to) in [("continue", "different"), ("target", "other"), ("UserMessage", "AgentMessage"), ("continue", "continue")] {
+            let file = try makeLog()
+            var delivery = try PendingDelivery.prepare(file: file.path, message: "continue")
+            try append(start, to: file)
+            try append(completedUser.replacingOccurrences(of: from, with: to), to: file)
+            XCTAssertEqual(delivery.poll() == .started, from == to)
+        }
+    }
+
+    func testLegacyCursorReplaysOnlyAfterPreparationAnchor() throws {
+        for after in [false, true] {
+            let file = try makeLog()
+            try append(start, to: file)
+            try append(completedUser, to: file)
+            let delivery = try PendingDelivery.prepare(file: file.path, message: "continue")
+            try append(start, to: file)
+            if after { try append(completedUser, to: file) }
+            var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(delivery)) as? [String: Any])
+            old.removeValue(forKey: "readsCompletedItems")
+            old["offset"] = try Data(contentsOf: file).count
+            old["phase"] = "uncertain"
+            var restored = try JSONDecoder().decode(PendingDelivery.self, from: JSONSerialization.data(withJSONObject: old))
+            XCTAssertEqual(restored.poll(), after ? .started : .uncertain)
+            XCTAssertEqual(try restore(restored), restored)
+        }
+    }
+
     private let user = #"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#
     private let start = #"{"type":"event_msg","payload":{"type":"task_started","turn_id":"target"}}"#
 
