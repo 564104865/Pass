@@ -8,15 +8,6 @@ struct DashboardRow: Identifiable, Equatable {
     let favorite, pinned, ignored, busy, completed, needsAttention: Bool
     let samples: [UsagePoint]
     let history, links: [String]
-    var displayTitle: String {
-        let prefix = "续 · "
-        var display = title[...]
-        while display.hasPrefix(prefix + prefix) {
-            display = display.dropFirst(prefix.count)
-        }
-        return String(display)
-    }
-
     var totalLimit: Int? = nil
     var totalProgress: Double? {
         guard let totalLimit, totalLimit > 0, total > 0 else { return nil }

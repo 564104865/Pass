@@ -380,7 +380,7 @@ struct DashboardView: View {
                     providerIcon(row.provider, size: 34)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
-                            Text(sessionTitle(row)).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                            Text(sessionTitle(row)).font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                             Group {
                                 if row.favorite { Image(systemName: "star.fill").foregroundColor(Color(rgb: 0xecaa34)) }
                                 if row.pinned { Image(systemName: "pin.fill").foregroundColor(blue) }
@@ -738,7 +738,7 @@ struct DashboardView: View {
     }
 
     private func sessionTitle(_ row: DashboardRow) -> String {
-        row.title.isEmpty ? tr("Untitled Session", "未命名会话") : row.displayTitle
+        row.title.isEmpty ? tr("Untitled Session", "未命名会话") : row.title
     }
 
     private func tr(_ english: String, _ chinese: String) -> String {

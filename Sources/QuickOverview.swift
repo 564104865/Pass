@@ -25,7 +25,7 @@ struct QuickOverview: View {
                         HStack(spacing: 10) {
                             icon(row, size: 34)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(row.displayTitle).font(.headline).lineLimit(1)
+                                Text(row.title).font(.headline).lineLimit(1).truncationMode(.middle)
                                 metadata(row)
                             }
                             Spacer(minLength: 0)
@@ -56,7 +56,7 @@ struct QuickOverview: View {
                         Button { open(row.id) } label: {
                             HStack(spacing: 10) {
                                 icon(row, size: 23)
-                                Text(row.displayTitle).font(.callout).lineLimit(1)
+                                Text(row.title).font(.callout).lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 4)
                                 usage(row).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             }.padding(.horizontal, 8).frame(height: 34)

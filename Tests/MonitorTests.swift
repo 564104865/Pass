@@ -79,6 +79,15 @@ final class MonitorTests: XCTestCase {
         wait(for: [update], timeout: 2)
     }
 
+    func testCodexNameSurvivesHandoffMessagesAndRenames() {
+        let thread = ThreadState(filePath: "/fixture.jsonl")
+        thread.users = ["【续接】请继续", "最近一条消息"]
+        for name in ["Pass 交接 · abc123", "续 · 续 · `项目` **原名** " + String(repeating: "长标题", count: 15)] {
+            XCTAssertEqual(AppDelegate.sessionName(for: thread, indexedTitle: name), name)
+        }
+        XCTAssertEqual(AppDelegate.sessionName(for: thread, indexedTitle: "  "), "最近一条消息")
+    }
+
     func testTitlesAndActiveSubagentsRefreshFromFixtures() throws {
         let monitor = try makeMonitor()
         let file = try codexFile("child", monitor: monitor)

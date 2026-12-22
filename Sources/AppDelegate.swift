@@ -838,14 +838,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// True for prompts Pass itself injected during a handoff (so they are not mistaken for real user requests).
-    private func looksLikeHandoffText(_ raw: String) -> Bool {
+    private static func looksLikeHandoffText(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.contains("【自动交接") || t.contains("【续接") || t.contains("【会话交接摘要】")
             || t.hasPrefix("继续当前工作：上一轮上下文即将用尽") || t.hasPrefix("自动交接：")
             || t.hasPrefix("附：上一会话交接摘要") || t.hasPrefix("$codex-handoff") || t.hasPrefix("Pass 交接")
     }
 
-    private func cleanDisplayLine(_ raw: String, max: Int = 28) -> String {
+    private static func cleanDisplayLine(_ raw: String, max: Int = 28) -> String {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         t = t.replacingOccurrences(of: "**", with: "")
         t = t.replacingOccurrences(of: "`", with: "")
@@ -856,10 +856,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Human-readable session name used in notifications / new-thread naming:
-    /// index title > last real user request > last assistant line > short id.
+    /// Prefer the provider title before deriving a label from messages.
     private func displayName(for t: ThreadState) -> String {
+        Self.sessionName(for: t, indexedTitle: monitor.title(for: t.threadId))
+    }
+
+    static func sessionName(for t: ThreadState, indexedTitle: String) -> String {
         if t.provider == .antigravity { return t.customTitle.isEmpty ? "Antigravity" : cleanDisplayLine(t.customTitle, max: 48) }
-        let idx = monitor.title(for: t.threadId).trimmingCharacters(in: .whitespacesAndNewlines)
+        let idx = indexedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Codex names are literal, including Pass-generated handoff names.
+        if t.provider == .codex && !idx.isEmpty { return idx }
         if !idx.isEmpty && !looksLikeHandoffText(idx) { return cleanDisplayLine(idx, max: 32) }
         if !t.customTitle.isEmpty && !looksLikeHandoffText(t.customTitle) { return cleanDisplayLine(t.customTitle, max: 32) }
         for u in t.users.reversed() {
@@ -1131,7 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let id = StatusSelection.source(for: t)
             guard seen.insert(id).inserted else { continue }
             let project = shortProjectName(projectPath(t))
-            var name = [t.provider.displayName, String(project.prefix(14)), String(displayName(for: t).prefix(26))]
+            var name = [t.provider.displayName, String(project.prefix(14)), displayName(for: t)]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             if !labels.insert(name).inserted { name += " · " + id.suffix(5) }
             choices.append(RingChoice(id: id, title: name))
